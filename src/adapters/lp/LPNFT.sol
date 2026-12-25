@@ -24,6 +24,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     using SafeERC20 for IERC20;
 
     uint256 public constant MAX_POSITIONS = 20;
+    uint256 public constant MAX_WHITELISTED_POOLS = 20;
 
     bytes32 public constant SOURCE_TYPE = keccak256("LP_PORTFOLIO_V1");
 
@@ -43,6 +44,10 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
 
     mapping(address pool => bool isWhitelisted) public override isPoolWhitelisted;
 
+    address[] private _whitelistedPools;
+
+    mapping(address pool => uint256 indexPlusOne) private _whitelistedPoolIndexPlusOne;
+
     mapping(uint256 tokenId => uint64 lockedUntil) private _lockedUntil;
 
     error ZeroAddress();
@@ -52,9 +57,11 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     error InvalidAmount();
     error InvalidTokenId();
     error InvalidPositionIndex(uint256 index);
+    error InvalidWhitelistIndex(uint256 index);
     error PositionNotFound(address pool);
     error InsufficientPositionAmount(uint256 available, uint256 requested);
     error TooManyPositions();
+    error TooManyWhitelistedPools();
     error PortfolioLocked(uint256 tokenId, uint64 lockedUntil);
     error UnauthorizedAdapter();
     error AdapterAlreadyConfigured();
@@ -124,13 +131,42 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     function setPoolWhitelisted(address pool, bool isWhitelisted) external override onlyOwner {
         if (pool == address(0)) revert ZeroAddress();
 
-        if (isWhitelisted && !_isAuthenticPool(pool)) {
-            revert InvalidPool(pool);
+        bool currentlyWhitelisted = isPoolWhitelisted[pool];
+
+        if (currentlyWhitelisted == isWhitelisted) {
+            return;
+        }
+
+        if (isWhitelisted) {
+            if (!_isAuthenticPool(pool)) {
+                revert InvalidPool(pool);
+            }
+
+            if (_whitelistedPools.length >= MAX_WHITELISTED_POOLS) {
+                revert TooManyWhitelistedPools();
+            }
+
+            _whitelistedPools.push(pool);
+            _whitelistedPoolIndexPlusOne[pool] = _whitelistedPools.length;
+        } else {
+            _removeWhitelistedPool(pool);
         }
 
         isPoolWhitelisted[pool] = isWhitelisted;
 
         emit PoolWhitelistUpdated(pool, isWhitelisted);
+    }
+
+    function whitelistedPoolCount() external view override returns (uint256) {
+        return _whitelistedPools.length;
+    }
+
+    function whitelistedPoolAt(uint256 index) external view override returns (address) {
+        if (index >= _whitelistedPools.length) {
+            revert InvalidWhitelistIndex(index);
+        }
+
+        return _whitelistedPools[index];
     }
 
     // ---------------------------------------------------------------------
@@ -245,9 +281,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
             uint256 oldAmount = position.lpAmount;
             uint256 newAmount = oldAmount + amount;
 
-            // The new deposit has age zero.
-            // Therefore only its proportion of the total amount shifts
-            // the weighted deposit timestamp towards the current time.
+            // Newly deposited LP has zero age.
             uint256 timestampShift =
                 Math.mulDiv(uint256(currentTimestamp - position.weightedDepositTimestamp), amount, newAmount);
 
@@ -261,8 +295,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     }
 
     /// @notice Withdraws LP tokens from the caller's portfolio.
-    /// @dev Removing liquidity does not rejuvenate the remaining position.
-    ///      Withdrawals remain available even if a pool is delisted.
+    /// @dev Withdrawals remain available even if a pool is delisted.
     function withdrawLP(uint256 tokenId, address pool, uint256 amount) external nonReentrant {
         if (amount == 0) revert InvalidAmount();
 
@@ -326,7 +359,6 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
 
         delete _positions[tokenId];
 
-        // _update permits burning only when the portfolio is empty.
         _burn(tokenId);
 
         emit PortfolioAssetsTransferred(tokenId, msg.sender, recipient);
@@ -387,6 +419,28 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
         positions.pop();
     }
 
+    function _removeWhitelistedPool(address pool) internal {
+        uint256 indexPlusOne = _whitelistedPoolIndexPlusOne[pool];
+
+        if (indexPlusOne == 0) {
+            return;
+        }
+
+        uint256 index = indexPlusOne - 1;
+        uint256 lastIndex = _whitelistedPools.length - 1;
+
+        if (index != lastIndex) {
+            address lastPool = _whitelistedPools[lastIndex];
+
+            _whitelistedPools[index] = lastPool;
+            _whitelistedPoolIndexPlusOne[lastPool] = index + 1;
+        }
+
+        _whitelistedPools.pop();
+
+        delete _whitelistedPoolIndexPlusOne[pool];
+    }
+
     function _isAuthenticPool(address pool) internal view returns (bool) {
         if (pool == address(0) || pool.code.length == 0) {
             return false;
@@ -438,7 +492,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
                 revert PortfolioIndexInconsistent(from, tokenId);
             }
 
-            // A self-transfer does not change the portfolio's age.
+            // A self-transfer does not reset portfolio age.
             if (to == from) {
                 return super._update(to, tokenId, auth);
             }

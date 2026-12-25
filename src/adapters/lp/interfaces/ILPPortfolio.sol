@@ -17,5 +17,9 @@ interface ILPPortfolio is IParticipationSource {
 
     function isPoolWhitelisted(address pool) external view returns (bool);
 
+    function whitelistedPoolCount() external view returns (uint256);
+
+    function whitelistedPoolAt(uint256 index) external view returns (address);
+
     function setPoolWhitelisted(address pool, bool isWhitelisted) external;
 }
