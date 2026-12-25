@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.39;
+
+import {IParticipationSource} from "../../../interfaces/IParticipationSource.sol";
+import {LPPortfolioTypes} from "../LPPortfolioTypes.sol";
+
+interface ILPPortfolio is IParticipationSource {
+    function portfolioOf(address account) external view returns (uint256 tokenId);
+
+    function portfolioOwner(uint256 tokenId) external view returns (address);
+
+    function positionCount(uint256 tokenId) external view returns (uint256);
+
+    function positionAt(uint256 tokenId, uint256 index) external view returns (LPPortfolioTypes.Position memory);
+
+    function lastTransferAt(uint256 tokenId) external view returns (uint64);
+
+    function isPoolWhitelisted(address pool) external view returns (bool);
+
+    function setPoolWhitelisted(address pool, bool isWhitelisted) external;
+}

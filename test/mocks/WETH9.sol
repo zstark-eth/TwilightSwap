@@ -13,7 +13,7 @@ contract WETH9 is ERC20 {
     function withdraw(uint256 amount) public {
         require(balanceOf(msg.sender) >= amount, "Insufficient WETH balance");
         _burn(msg.sender, amount);
-        (bool ok, ) = payable(msg.sender).call{value: amount}("");
+        (bool ok,) = payable(msg.sender).call{value: amount}("");
         require(ok, "ETH transfer failed");
     }
 

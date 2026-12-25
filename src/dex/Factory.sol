@@ -4,22 +4,21 @@ pragma solidity ^0.8.28;
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "./Pool.sol";
 
-contract Factory is Ownable{
-
+contract Factory is Ownable {
     constructor() Ownable(msg.sender) {}
-   event PairCreated(address indexed token0, address indexed token1, address pair, uint);
+    event PairCreated(address indexed token0, address indexed token1, address pair, uint256);
 
-    mapping (address => mapping(address => address)) public getPair;
+    mapping(address => mapping(address => address)) public getPair;
     address[] public allPairs;
 
-    function sortTokens(address tokenA, address tokenB) internal pure returns (address token0, address token1){
+    function sortTokens(address tokenA, address tokenB) internal pure returns (address token0, address token1) {
         require(tokenA != tokenB, "IDENTICAL_ADDRESSES");
         (token0, token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
         require(token0 != address(0) && token1 != address(0), "ZERO_ADDRESS");
     }
 
     function allPairsLength() external view returns (uint256) {
-    return allPairs.length;
+        return allPairs.length;
     }
 
     function createPair(address tokenA, address tokenB) public returns (address pair) {
@@ -29,7 +28,7 @@ contract Factory is Ownable{
         getPair[token0][token1] = pair;
         getPair[token1][token0] = pair;
         allPairs.push(pair);
-       emit PairCreated(token0, token1, pair, allPairs.length);
-       return pair;
+        emit PairCreated(token0, token1, pair, allPairs.length);
+        return pair;
     }
 }
