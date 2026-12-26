@@ -251,4 +251,61 @@ contract LPVotingPowerTest is Test {
     function testAdapterReturnsCorrectSource() public {
         assertEq(address(votingPower.source()), address(portfolio));
     }
+
+    function testParticipationIdOf() public {
+        assertEq(
+            votingPower.participationIdOf(address(this)),
+            bytes32(0)
+        );
+
+        uint256 tokenId = _deposit();
+
+        assertEq(
+            votingPower.participationIdOf(address(this)),
+            bytes32(tokenId)
+        );
+    }
+
+    function testGovernanceCanCreateSnapshotThroughAdapter() public {
+        // The adapter must own LPValuator to create snapshots.
+        valuator.transferOwnership(address(votingPower));
+
+        (bytes32 snapshotId, uint64 timestamp) =
+            votingPower.createValuationSnapshot();
+
+        assertTrue(valuator.snapshotExists(snapshotId));
+        assertEq(timestamp, uint64(block.timestamp));
+    }
+
+    function testOnlyGovernanceCanCreateSnapshotThroughAdapter() public {
+        vm.prank(alice);
+
+        vm.expectPartialRevert(
+            LPVotingPower.UnauthorizedGovernance.selector
+        );
+
+        votingPower.createValuationSnapshot();
+    }
+
+    function testGovernanceCoreCanBeConfiguredOnce() public {
+        LPVotingPower unconfiguredAdapter = new LPVotingPower(
+            address(portfolio),
+            address(valuator),
+            address(0),
+            MIN_AGE
+        );
+
+        unconfiguredAdapter.setGovernanceCore(address(this));
+
+        assertEq(
+            unconfiguredAdapter.governanceCore(),
+            address(this)
+        );
+
+        vm.expectPartialRevert(
+            LPVotingPower.GovernanceCoreAlreadySet.selector
+        );
+
+        unconfiguredAdapter.setGovernanceCore(address(this));
+    }
 }

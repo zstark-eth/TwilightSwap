@@ -1,39 +1,63 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.39;
 
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
 import {IParticipationSource} from "../../interfaces/IParticipationSource.sol";
 import {IVotingPowerAdapter} from "../../interfaces/IVotingPowerAdapter.sol";
 import {ILPPortfolio} from "./interfaces/ILPPortfolio.sol";
 import {ILPValuator} from "./interfaces/ILPValuator.sol";
 import {LPPortfolioTypes} from "./LPPortfolioTypes.sol";
 
-contract LPVotingPower is IVotingPowerAdapter {
+contract LPVotingPower is Ownable, IVotingPowerAdapter {
     ILPPortfolio public immutable portfolio;
     ILPValuator public immutable valuator;
 
-    address public immutable governanceCore;
+    address public governanceCore;
+
     uint64 public immutable minPositionAge;
 
     error ZeroAddress();
     error InvalidContract(address target);
     error InvalidMinimumPositionAge();
     error UnauthorizedGovernance();
+    error InvalidGovernanceCore();
+    error GovernanceCoreAlreadySet();
     error InvalidParticipationId();
     error InvalidParticipant();
     error NotPortfolioOwner(uint256 tokenId, address participant);
     error InvalidSnapshot(bytes32 snapshotId);
-    error SnapshotTimestampMismatch(uint64 suppliedTimestamp, uint64 actualTimestamp);
-    error ParticipationNotLocked(uint256 tokenId, uint64 lockedUntil);
+    error SnapshotTimestampMismatch(
+        uint64 suppliedTimestamp,
+        uint64 actualTimestamp
+    );
+    error ParticipationNotLocked(
+        uint256 tokenId,
+        uint64 lockedUntil
+    );
+
+    event GovernanceCoreConfigured(address indexed governanceCore);
 
     modifier onlyGovernance() {
-        if (msg.sender != governanceCore) {
+        if (
+            governanceCore == address(0) ||
+            msg.sender != governanceCore
+        ) {
             revert UnauthorizedGovernance();
         }
         _;
     }
 
-    constructor(address portfolio_, address valuator_, address governanceCore_, uint64 minPositionAge_) {
-        if (portfolio_ == address(0) || valuator_ == address(0) || governanceCore_ == address(0)) {
+    constructor(
+        address portfolio_,
+        address valuator_,
+        address governanceCore_,
+        uint64 minPositionAge_
+    ) Ownable(msg.sender) {
+        if (
+            portfolio_ == address(0) ||
+            valuator_ == address(0)
+        ) {
             revert ZeroAddress();
         }
 
@@ -45,8 +69,11 @@ contract LPVotingPower is IVotingPowerAdapter {
             revert InvalidContract(valuator_);
         }
 
-        if (governanceCore_.code.length == 0) {
-            revert InvalidContract(governanceCore_);
+        if (
+            governanceCore_ != address(0) &&
+            governanceCore_.code.length == 0
+        ) {
+            revert InvalidGovernanceCore();
         }
 
         if (minPositionAge_ == 0) {
@@ -57,26 +84,80 @@ contract LPVotingPower is IVotingPowerAdapter {
         valuator = ILPValuator(valuator_);
         governanceCore = governanceCore_;
         minPositionAge = minPositionAge_;
+
+        if (governanceCore_ != address(0)) {
+            emit GovernanceCoreConfigured(governanceCore_);
+        }
     }
 
     // ---------------------------------------------------------------------
-    // Adapter configuration
+    // Configuration
     // ---------------------------------------------------------------------
 
-    /// @notice Returns the participation source used by this adapter.
-    function source() external view override returns (IParticipationSource) {
+    /// @notice Sets Governance Core exactly once.
+    /// @dev Allows deployment without a circular address dependency.
+    function setGovernanceCore(address governanceCore_)
+        external
+        onlyOwner
+    {
+        if (governanceCore != address(0)) {
+            revert GovernanceCoreAlreadySet();
+        }
+
+        if (
+            governanceCore_ == address(0) ||
+            governanceCore_.code.length == 0
+        ) {
+            revert InvalidGovernanceCore();
+        }
+
+        governanceCore = governanceCore_;
+
+        emit GovernanceCoreConfigured(governanceCore_);
+    }
+
+    // ---------------------------------------------------------------------
+    // Adapter interface
+    // ---------------------------------------------------------------------
+
+    function source()
+        external
+        view
+        override
+        returns (IParticipationSource)
+    {
         return IParticipationSource(address(portfolio));
+    }
+
+    /// @notice Resolves an account to its LP Portfolio NFT identifier.
+    function participationIdOf(
+        address participant
+    ) external view override returns (bytes32 participationId) {
+        if (participant == address(0)) {
+            revert InvalidParticipant();
+        }
+
+        return bytes32(portfolio.portfolioOf(participant));
+    }
+
+    /// @notice Creates a snapshot through the LP valuation module.
+    /// @dev LPValuator ownership must be transferred to this adapter.
+    function createValuationSnapshot()
+        external
+        override
+        onlyGovernance
+        returns (bytes32 snapshotId, uint64 valuationTimestamp)
+    {
+        snapshotId = valuator.createSnapshot();
+        valuationTimestamp = valuator.snapshotTimestamp(snapshotId);
     }
 
     // ---------------------------------------------------------------------
     // Voting power valuation
     // ---------------------------------------------------------------------
 
-    /// @notice Returns the total eligible economic value of a portfolio.
-    /// @dev
-    /// The result is denominated in USD with 18 decimals.
-    /// Only positions mature at the snapshot timestamp are counted.
-    /// The quadratic voting formula is intentionally not applied here.
+    /// @notice Returns the eligible economic value of a portfolio.
+    /// @dev The result is denominated in USD with 18 decimals.
     function getEligibleValue(
         bytes32 participationId,
         address participant,
@@ -97,10 +178,14 @@ contract LPVotingPower is IVotingPowerAdapter {
             revert InvalidSnapshot(valuationSnapshotId);
         }
 
-        uint64 actualTimestamp = valuator.snapshotTimestamp(valuationSnapshotId);
+        uint64 actualTimestamp =
+            valuator.snapshotTimestamp(valuationSnapshotId);
 
         if (valuationTimestamp != actualTimestamp) {
-            revert SnapshotTimestampMismatch(valuationTimestamp, actualTimestamp);
+            revert SnapshotTimestampMismatch(
+                valuationTimestamp,
+                actualTimestamp
+            );
         }
 
         address currentOwner = portfolio.portfolioOwner(tokenId);
@@ -109,28 +194,33 @@ contract LPVotingPower is IVotingPowerAdapter {
             revert NotPortfolioOwner(tokenId, participant);
         }
 
-        // Governance must lock the portfolio before creating the snapshot.
-        // The lock must remain active while this value is being used.
-        uint64 lockedUntil = portfolio.participationLockedUntil(participationId);
+        uint64 lockedUntil =
+            portfolio.participationLockedUntil(participationId);
 
         if (lockedUntil <= block.timestamp) {
             revert ParticipationNotLocked(tokenId, lockedUntil);
         }
 
-        uint64 portfolioTransferAt = portfolio.lastTransferAt(tokenId);
+        uint64 portfolioTransferAt =
+            portfolio.lastTransferAt(tokenId);
 
         uint256 count = portfolio.positionCount(tokenId);
 
         for (uint256 i; i < count; ++i) {
-            LPPortfolioTypes.Position memory position = portfolio.positionAt(tokenId, i);
+            LPPortfolioTypes.Position memory position =
+                portfolio.positionAt(tokenId, i);
 
-            // Eligibility is frozen by the snapshot, not by the
-            // current whitelist state.
-            if (!valuator.poolIncludedInSnapshot(valuationSnapshotId, position.pool)) {
+            if (
+                !valuator.poolIncludedInSnapshot(
+                    valuationSnapshotId,
+                    position.pool
+                )
+            ) {
                 continue;
             }
 
-            uint64 effectiveDepositTimestamp = position.weightedDepositTimestamp;
+            uint64 effectiveDepositTimestamp =
+                position.weightedDepositTimestamp;
 
             if (portfolioTransferAt > effectiveDepositTimestamp) {
                 effectiveDepositTimestamp = portfolioTransferAt;
@@ -140,13 +230,18 @@ contract LPVotingPower is IVotingPowerAdapter {
                 continue;
             }
 
-            uint256 positionAge = uint256(valuationTimestamp - effectiveDepositTimestamp);
+            uint256 positionAge =
+                uint256(valuationTimestamp - effectiveDepositTimestamp);
 
             if (positionAge < minPositionAge) {
                 continue;
             }
 
-            eligibleValue += valuator.getLPValue(valuationSnapshotId, position.pool, position.lpAmount);
+            eligibleValue += valuator.getLPValue(
+                valuationSnapshotId,
+                position.pool,
+                position.lpAmount
+            );
         }
     }
 
@@ -154,9 +249,13 @@ contract LPVotingPower is IVotingPowerAdapter {
     // Participation locking
     // ---------------------------------------------------------------------
 
-    /// @notice Locks a portfolio through the configured source.
-    /// @dev Governance Core is the only authorized caller.
-    function lockParticipation(bytes32 participationId, uint64 lockedUntil) external override onlyGovernance {
-        portfolio.lockParticipation(participationId, lockedUntil);
+    function lockParticipation(
+        bytes32 participationId,
+        uint64 lockedUntil
+    ) external override onlyGovernance {
+        portfolio.lockParticipation(
+            participationId,
+            lockedUntil
+        );
     }
 }
