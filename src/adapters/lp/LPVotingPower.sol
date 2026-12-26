@@ -15,11 +15,8 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
 
     address public governanceCore;
 
-    uint64 public immutable minPositionAge;
-
     error ZeroAddress();
     error InvalidContract(address target);
-    error InvalidMinimumPositionAge();
     error UnauthorizedGovernance();
     error InvalidGovernanceCore();
     error GovernanceCoreAlreadySet();
@@ -29,6 +26,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     error InvalidSnapshot(bytes32 snapshotId);
     error SnapshotTimestampMismatch(uint64 suppliedTimestamp, uint64 actualTimestamp);
     error ParticipationNotLocked(uint256 tokenId, uint64 lockedUntil);
+    error InvalidMinimumParticipationAge();
 
     event GovernanceCoreConfigured(address indexed governanceCore);
 
@@ -39,9 +37,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         _;
     }
 
-    constructor(address portfolio_, address valuator_, address governanceCore_, uint64 minPositionAge_)
-        Ownable(msg.sender)
-    {
+    constructor(address portfolio_, address valuator_, address governanceCore_) Ownable(msg.sender) {
         if (portfolio_ == address(0) || valuator_ == address(0)) {
             revert ZeroAddress();
         }
@@ -58,14 +54,9 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
             revert InvalidGovernanceCore();
         }
 
-        if (minPositionAge_ == 0) {
-            revert InvalidMinimumPositionAge();
-        }
-
         portfolio = ILPPortfolio(portfolio_);
         valuator = ILPValuator(valuator_);
         governanceCore = governanceCore_;
-        minPositionAge = minPositionAge_;
 
         if (governanceCore_ != address(0)) {
             emit GovernanceCoreConfigured(governanceCore_);
@@ -131,7 +122,8 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         bytes32 participationId,
         address participant,
         uint64 valuationTimestamp,
-        bytes32 valuationSnapshotId
+        bytes32 valuationSnapshotId,
+        uint64 minimumParticipationAge
     ) external view override returns (uint256 eligibleValue) {
         uint256 tokenId = uint256(participationId);
 
@@ -141,6 +133,10 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
 
         if (participant == address(0)) {
             revert InvalidParticipant();
+        }
+
+        if (minimumParticipationAge == 0) {
+            revert InvalidMinimumParticipationAge();
         }
 
         if (!valuator.snapshotExists(valuationSnapshotId)) {
@@ -188,7 +184,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
 
             uint256 positionAge = uint256(valuationTimestamp - effectiveDepositTimestamp);
 
-            if (positionAge < minPositionAge) {
+            if (positionAge < minimumParticipationAge) {
                 continue;
             }
 

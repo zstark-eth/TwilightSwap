@@ -13,10 +13,10 @@ import {ProposalTypes} from "../../src/core/ProposalTypes.sol";
 import {MockLPFactory, MockLPToken} from "../mocks/MockLPFactory.sol";
 import {MockAsset} from "../mocks/MockAsset.sol";
 import {MockV3Aggregator} from "../mocks/MockV3Aggregator.sol";
+import {MockGovernanceExecutor} from "../mocks/MockGovernanceExecutor.sol";
 
 contract GovernanceCoreTest is Test {
-    uint64 internal constant MIN_POSITION_AGE = 50 days;
-
+    uint64 internal constant MIN_POSITION_AGE = 30 days;
     uint256 internal constant MIN_SUPPORTER_VALUE = 500 ether;
 
     bytes32 internal constant PROPOSAL_HASH = keccak256("Change protocol parameters");
@@ -28,6 +28,7 @@ contract GovernanceCoreTest is Test {
     LPValuator internal valuator;
     LPVotingPower internal votingPower;
     GovernanceCore internal governance;
+    MockGovernanceExecutor internal governanceExecutor;
 
     MockAsset internal weth;
     MockAsset internal usdc;
@@ -91,7 +92,7 @@ contract GovernanceCoreTest is Test {
         // Adapter and Governance Core
         // -------------------------------------------------------------
 
-        votingPower = new LPVotingPower(address(portfolio), address(valuator), address(0), MIN_POSITION_AGE);
+        votingPower = new LPVotingPower(address(portfolio), address(valuator), address(0));
 
         portfolio.setAdapter(address(votingPower));
 
@@ -100,23 +101,29 @@ contract GovernanceCoreTest is Test {
 
         governance = new GovernanceCore(address(votingPower), MIN_SUPPORTER_VALUE);
 
+        governanceExecutor = new MockGovernanceExecutor();
+
+        governance.setGovernanceExecutor(address(governanceExecutor));
+
         votingPower.setGovernanceCore(address(governance));
 
         // -------------------------------------------------------------
-        // Mature LP portfolios
+        // LP portfolios
         // -------------------------------------------------------------
 
+        // 250 LP = $10,000.
         _depositFor(proposer, 250 ether);
 
+        // Each supporter has 12.5 LP = $500.
         for (uint256 i; i < 20; ++i) {
             supporters[i] = address(uint160(0x1000 + i));
             _depositFor(supporters[i], 12.5 ether);
         }
 
-        // $4,000 portfolio: enough to exist, but below proposer minimum.
+        // 100 LP = $4,000: below proposer minimum.
         _depositFor(weakProposer, 100 ether);
 
-        // $200 portfolio: below supporter minimum.
+        // 5 LP = $200: below supporter minimum.
         _depositFor(weakSupporter, 5 ether);
     }
 
@@ -158,6 +165,87 @@ contract GovernanceCoreTest is Test {
     }
 
     // ---------------------------------------------------------------------
+    // Initial parameters
+    // ---------------------------------------------------------------------
+
+    function testInitialGovernanceParameters() public view {
+        assertEq(governance.minProposerValue(), 5_000 ether);
+        assertEq(governance.minParticipationAge(), 30 days);
+        assertEq(governance.minSupporters(), 15);
+
+        assertEq(governance.minimumSupporterValue(), MIN_SUPPORTER_VALUE);
+    }
+
+    // ---------------------------------------------------------------------
+    // DAO parameter configuration
+    // ---------------------------------------------------------------------
+
+    function testGovernanceExecutorCanUpdateParameters() public {
+        governanceExecutor.updateParameters(governance, 6_000 ether, 45 days, 18, 750 ether);
+
+        assertEq(governance.minProposerValue(), 6_000 ether);
+        assertEq(governance.minParticipationAge(), 45 days);
+        assertEq(governance.minSupporters(), 18);
+
+        assertEq(governance.minimumSupporterValue(), 750 ether);
+    }
+
+    function testOnlyGovernanceExecutorCanUpdateParameters() public {
+        vm.expectPartialRevert(GovernanceCore.UnauthorizedGovernanceExecutor.selector);
+
+        governance.updateGovernanceParameters(6_000 ether, 45 days, 18, 750 ether);
+    }
+
+    function testRejectsInvalidGovernanceParameters() public {
+        vm.expectPartialRevert(GovernanceCore.InvalidGovernanceParameters.selector);
+
+        governanceExecutor.updateParameters(governance, 0, 30 days, 15, 500 ether);
+
+        vm.expectPartialRevert(GovernanceCore.InvalidGovernanceParameters.selector);
+
+        governanceExecutor.updateParameters(governance, 5_000 ether, 0, 15, 500 ether);
+
+        vm.expectPartialRevert(GovernanceCore.InvalidGovernanceParameters.selector);
+
+        governanceExecutor.updateParameters(governance, 5_000 ether, 30 days, 0, 500 ether);
+
+        vm.expectPartialRevert(GovernanceCore.InvalidGovernanceParameters.selector);
+
+        governanceExecutor.updateParameters(governance, 5_000 ether, 30 days, 1_001, 500 ether);
+
+        vm.expectPartialRevert(GovernanceCore.InvalidGovernanceParameters.selector);
+
+        governanceExecutor.updateParameters(governance, 5_000 ether, 30 days, 15, 0);
+    }
+
+    function testGovernanceExecutorCanOnlyBeConfiguredOnce() public {
+        MockGovernanceExecutor anotherExecutor = new MockGovernanceExecutor();
+
+        vm.expectPartialRevert(GovernanceCore.GovernanceExecutorAlreadySet.selector);
+
+        governance.setGovernanceExecutor(address(anotherExecutor));
+    }
+
+    function testProposalKeepsItsOriginalGovernanceParameters() public {
+        uint256 proposalId = _createProposal();
+
+        governanceExecutor.updateParameters(governance, 6_000 ether, 45 days, 18, 750 ether);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        assertEq(proposal.minimumProposerValue, 5_000 ether);
+        assertEq(proposal.minimumParticipationAge, 30 days);
+        assertEq(proposal.requiredSupporters, 15);
+
+        assertEq(proposal.minimumSupporterValue, MIN_SUPPORTER_VALUE);
+
+        // Current parameters have changed.
+        assertEq(governance.minProposerValue(), 6_000 ether);
+        assertEq(governance.minParticipationAge(), 45 days);
+        assertEq(governance.minSupporters(), 18);
+    }
+
+    // ---------------------------------------------------------------------
     // Proposal creation
     // ---------------------------------------------------------------------
 
@@ -179,6 +267,10 @@ contract GovernanceCoreTest is Test {
 
         assertEq(proposal.supporterCount, 0);
         assertTrue(proposal.proposerSnapshotId != bytes32(0));
+
+        assertEq(proposal.minimumProposerValue, 5_000 ether);
+        assertEq(proposal.minimumParticipationAge, 30 days);
+        assertEq(proposal.requiredSupporters, 15);
     }
 
     function testProposerPortfolioIsLockedDuringPreDAO() public {
@@ -305,44 +397,18 @@ contract GovernanceCoreTest is Test {
         assertEq(proposal.supporterCount, 1);
     }
 
-    function testMinimumSupporterValueIsCapturedPerProposal() public {
-        uint256 proposalId = _createProposal();
-
-        governance.setMinimumSupporterValue(1_000 ether);
-
-        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
-
-        assertEq(proposal.minimumSupporterValue, MIN_SUPPORTER_VALUE);
-
-        assertEq(governance.minimumSupporterValue(), 1_000 ether);
-    }
-
-    function testOnlyOwnerCanChangeSupporterThreshold() public {
-        vm.expectRevert();
-
-        vm.prank(proposer);
-
-        governance.setMinimumSupporterValue(1_000 ether);
-    }
-
-    function testRejectsZeroSupporterThreshold() public {
-        vm.expectPartialRevert(GovernanceCore.InvalidMinimumSupporterValue.selector);
-
-        governance.setMinimumSupporterValue(0);
-    }
-
     // ---------------------------------------------------------------------
     // PreDAO finalization
     // ---------------------------------------------------------------------
 
-    function testPreDAOPassesWithTwentyDistinctSupporters() public {
+    function testPreDAOPassesWithFifteenDistinctSupporters() public {
         uint256 proposalId = _createProposal();
 
-        _supportAll(proposalId, 20);
+        _supportAll(proposalId, 15);
 
         ProposalTypes.Proposal memory activeProposal = governance.getProposal(proposalId);
 
-        assertEq(activeProposal.supporterCount, 20);
+        assertEq(activeProposal.supporterCount, 15);
 
         vm.warp(activeProposal.preDaoEndsAt);
 
@@ -355,10 +421,10 @@ contract GovernanceCoreTest is Test {
         assertEq(finalizedProposal.mainDaoStartsAt, activeProposal.preDaoEndsAt + 3 days);
     }
 
-    function testPreDAOFailsWithNineteenSupporters() public {
+    function testPreDAOFailsWithFourteenSupporters() public {
         uint256 proposalId = _createProposal();
 
-        _supportAll(proposalId, 19);
+        _supportAll(proposalId, 14);
 
         ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
 

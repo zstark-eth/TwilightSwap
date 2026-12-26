@@ -26,8 +26,13 @@ library ProposalTypes {
         uint64 preDaoEndsAt;
         uint64 mainDaoStartsAt;
 
-        uint32 supporterCount;
+        // Governance parameters frozen at proposal creation.
+        uint256 minimumProposerValue;
+        uint64 minimumParticipationAge;
+        uint32 requiredSupporters;
         uint256 minimumSupporterValue;
+
+        uint32 supporterCount;
 
         Status status;
     }

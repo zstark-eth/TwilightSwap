@@ -59,7 +59,7 @@ contract LPVotingPowerTest is Test {
         valuator.setAssetConfig(address(usdc), address(usdcUsdFeed), 1 days);
 
         // The test contract acts as Governance Core.
-        votingPower = new LPVotingPower(address(portfolio), address(valuator), address(this), MIN_AGE);
+        votingPower = new LPVotingPower(address(portfolio), address(valuator), address(this));
 
         portfolio.setAdapter(address(votingPower));
     }
@@ -95,9 +95,8 @@ contract LPVotingPowerTest is Test {
     function testMaturePositionReturnsEligibleValue() public {
         (uint256 tokenId, bytes32 snapshotId) = _maturePortfolioAndSnapshot();
 
-        uint256 value = votingPower.getEligibleValue(
-            bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId
-        );
+        uint256 value =
+            _getEligibleValue(bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId);
 
         // 10 LP out of 1,000 LP.
         // Total pool value is $40,000.
@@ -115,9 +114,8 @@ contract LPVotingPowerTest is Test {
 
         bytes32 snapshotId = valuator.createSnapshot();
 
-        uint256 value = votingPower.getEligibleValue(
-            bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId
-        );
+        uint256 value =
+            _getEligibleValue(bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId);
 
         assertEq(value, 0);
     }
@@ -125,9 +123,8 @@ contract LPVotingPowerTest is Test {
     function testPositionMaturesAtExactAgeBoundary() public {
         (uint256 tokenId, bytes32 snapshotId) = _maturePortfolioAndSnapshot();
 
-        uint256 value = votingPower.getEligibleValue(
-            bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId
-        );
+        uint256 value =
+            _getEligibleValue(bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId);
 
         assertGt(value, 0);
     }
@@ -144,7 +141,7 @@ contract LPVotingPowerTest is Test {
 
         vm.expectPartialRevert(LPVotingPower.NotPortfolioOwner.selector);
 
-        votingPower.getEligibleValue(bytes32(tokenId), alice, snapshotTime, snapshotId);
+        _getEligibleValue(bytes32(tokenId), alice, snapshotTime, snapshotId);
     }
 
     function testTransferResetsPositionMaturity() public {
@@ -159,8 +156,7 @@ contract LPVotingPowerTest is Test {
 
         bytes32 snapshotId = valuator.createSnapshot();
 
-        uint256 value =
-            votingPower.getEligibleValue(bytes32(tokenId), alice, valuator.snapshotTimestamp(snapshotId), snapshotId);
+        uint256 value = _getEligibleValue(bytes32(tokenId), alice, valuator.snapshotTimestamp(snapshotId), snapshotId);
 
         assertEq(value, 0);
     }
@@ -175,9 +171,8 @@ contract LPVotingPowerTest is Test {
         // Delisting after snapshot does not change this DAO's snapshot.
         portfolio.setPoolWhitelisted(address(pool), false);
 
-        uint256 value = votingPower.getEligibleValue(
-            bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId
-        );
+        uint256 value =
+            _getEligibleValue(bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId);
 
         assertEq(value, 400 ether);
     }
@@ -189,7 +184,7 @@ contract LPVotingPowerTest is Test {
 
         vm.expectPartialRevert(LPVotingPower.SnapshotTimestampMismatch.selector);
 
-        votingPower.getEligibleValue(bytes32(tokenId), address(this), correctTimestamp + 1, snapshotId);
+        _getEligibleValue(bytes32(tokenId), address(this), correctTimestamp + 1, snapshotId);
     }
 
     function testRejectsUnknownSnapshot() public {
@@ -197,7 +192,7 @@ contract LPVotingPowerTest is Test {
 
         vm.expectPartialRevert(LPVotingPower.InvalidSnapshot.selector);
 
-        votingPower.getEligibleValue(bytes32(tokenId), address(this), uint64(block.timestamp), bytes32(uint256(123)));
+        _getEligibleValue(bytes32(tokenId), address(this), uint64(block.timestamp), bytes32(uint256(123)));
     }
 
     // ---------------------------------------------------------------------
@@ -221,7 +216,7 @@ contract LPVotingPowerTest is Test {
 
         vm.expectPartialRevert(LPVotingPower.ParticipationNotLocked.selector);
 
-        votingPower.getEligibleValue(bytes32(tokenId), address(this), snapshotTime, snapshotId);
+        _getEligibleValue(bytes32(tokenId), address(this), snapshotTime, snapshotId);
     }
 
     function testOnlyGovernanceCanLockParticipation() public {
@@ -279,9 +274,7 @@ contract LPVotingPowerTest is Test {
     }
 
     function testGovernanceCoreCanBeConfiguredOnce() public {
-        LPVotingPower unconfiguredAdapter =
-            new LPVotingPower(address(portfolio), address(valuator), address(0), MIN_AGE);
-
+        LPVotingPower unconfiguredAdapter = new LPVotingPower(address(portfolio), address(valuator), address(0));
         unconfiguredAdapter.setGovernanceCore(address(this));
 
         assertEq(unconfiguredAdapter.governanceCore(), address(this));
@@ -289,5 +282,14 @@ contract LPVotingPowerTest is Test {
         vm.expectPartialRevert(LPVotingPower.GovernanceCoreAlreadySet.selector);
 
         unconfiguredAdapter.setGovernanceCore(address(this));
+    }
+
+    function _getEligibleValue(
+        bytes32 participationId,
+        address participant,
+        uint64 valuationTimestamp,
+        bytes32 snapshotId
+    ) internal view returns (uint256) {
+        return votingPower.getEligibleValue(participationId, participant, valuationTimestamp, snapshotId, MIN_AGE);
     }
 }

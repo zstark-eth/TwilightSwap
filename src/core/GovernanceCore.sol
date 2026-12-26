@@ -9,9 +9,13 @@ import {IParticipationSource} from "../interfaces/IParticipationSource.sol";
 import {ProposalTypes} from "./ProposalTypes.sol";
 
 contract GovernanceCore is Ownable, ReentrancyGuard {
-    uint256 public constant MIN_PROPOSER_VALUE = 10_000 ether;
+    // Initial governance parameters.
+    uint256 public minProposerValue = 5_000 ether;
+    uint64 public minParticipationAge = 30 days;
+    uint32 public minSupporters = 15;
 
-    uint32 public constant MIN_SUPPORTERS = 20;
+    // Safety bounds for future DAO-controlled configuration.
+    uint32 public constant MAX_CONFIGURABLE_SUPPORTERS = 1_000;
 
     uint64 public constant PRE_DAO_DURATION = 1 days;
     uint64 public constant MAIN_DAO_DELAY = 3 days;
@@ -20,10 +24,9 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     IVotingPowerAdapter public immutable votingPowerAdapter;
 
     uint256 public proposalCount;
-
-    /// @notice Minimum economic value required from a PreDAO supporter.
-    /// @dev The value is copied into every new proposal.
     uint256 public minimumSupporterValue;
+
+    address public governanceExecutor;
 
     mapping(uint256 proposalId => ProposalTypes.Proposal proposal) private _proposals;
 
@@ -44,6 +47,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     error PreDAOStillActive(uint256 proposalId, uint64 endsAt);
     error AlreadySupported(uint256 proposalId);
     error TimestampOverflow();
+    error GovernanceExecutorAlreadySet();
+    error InvalidGovernanceExecutor();
+    error UnauthorizedGovernanceExecutor();
+    error InvalidGovernanceParameters();
 
     event ProposalCreated(
         uint256 indexed proposalId,
@@ -54,15 +61,17 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         bytes32 proposerSnapshotId
     );
 
-    /// @notice Emits the new aggregate count without exposing a stored
-    ///         supporter address or portfolio identifier in the event.
+    event GovernanceParametersUpdated(
+        uint256 minProposerValue, uint64 minParticipationAge, uint32 minSupporters, uint256 minimumSupporterValue
+    );
+
+    event GovernanceExecutorConfigured(address indexed executor);
+
     event SupportRegistered(uint256 indexed proposalId, uint32 supporterCount);
 
     event PreDAOFinalized(
         uint256 indexed proposalId, ProposalTypes.Status status, uint32 supporterCount, uint64 mainDaoStartsAt
     );
-
-    event MinimumSupporterValueUpdated(uint256 oldValue, uint256 newValue);
 
     constructor(address votingPowerAdapter_, uint256 initialMinimumSupporterValue_) Ownable(msg.sender) {
         if (votingPowerAdapter_ == address(0) || votingPowerAdapter_.code.length == 0) {
@@ -86,21 +95,59 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     }
 
     // ---------------------------------------------------------------------
+    // Access control
+    // ---------------------------------------------------------------------
+
+    modifier onlyGovernanceExecutor() {
+        if (governanceExecutor == address(0) || msg.sender != governanceExecutor) {
+            revert UnauthorizedGovernanceExecutor();
+        }
+        _;
+    }
+
+    // ---------------------------------------------------------------------
     // Configuration
     // ---------------------------------------------------------------------
 
-    /// @notice Sets the minimum value required from future PreDAO supporters.
-    /// @dev Existing proposals retain their original threshold.
-    function setMinimumSupporterValue(uint256 newMinimum) external onlyOwner {
-        if (newMinimum == 0) {
-            revert InvalidMinimumSupporterValue();
+    /// @notice Configures the DAO execution contract exactly once.
+    /// @dev This is an initial deployment operation controlled by the owner.
+    function setGovernanceExecutor(address executor) external onlyOwner {
+        if (governanceExecutor != address(0)) {
+            revert GovernanceExecutorAlreadySet();
         }
 
-        uint256 oldMinimum = minimumSupporterValue;
+        if (executor == address(0) || executor.code.length == 0) {
+            revert InvalidGovernanceExecutor();
+        }
 
-        minimumSupporterValue = newMinimum;
+        governanceExecutor = executor;
 
-        emit MinimumSupporterValueUpdated(oldMinimum, newMinimum);
+        emit GovernanceExecutorConfigured(executor);
+    }
+
+    /// @notice Updates governance parameters through approved DAO execution.
+    /// @dev Only the configured execution contract may call this function.
+    function updateGovernanceParameters(
+        uint256 newMinProposerValue,
+        uint64 newMinParticipationAge,
+        uint32 newMinSupporters,
+        uint256 newMinimumSupporterValue
+    ) external onlyGovernanceExecutor {
+        if (
+            newMinProposerValue == 0 || newMinParticipationAge == 0 || newMinSupporters == 0
+                || newMinSupporters > MAX_CONFIGURABLE_SUPPORTERS || newMinimumSupporterValue == 0
+        ) {
+            revert InvalidGovernanceParameters();
+        }
+
+        minProposerValue = newMinProposerValue;
+        minParticipationAge = newMinParticipationAge;
+        minSupporters = newMinSupporters;
+        minimumSupporterValue = newMinimumSupporterValue;
+
+        emit GovernanceParametersUpdated(
+            newMinProposerValue, newMinParticipationAge, newMinSupporters, newMinimumSupporterValue
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -108,7 +155,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     // ---------------------------------------------------------------------
 
     /// @notice Creates a proposal and starts its PreDAO phase.
-    /// @dev The proposer must hold mature participation worth at least $10,000.
+    /// @dev The proposer must satisfy the current frozen requirements.
     function createProposal(bytes32 contentHash, string calldata metadataURI)
         external
         nonReentrant
@@ -120,18 +167,24 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
         _checkProposalCooldown(msg.sender);
 
+        // Freeze current governance parameters for this proposal.
+        uint256 proposerValueRequirement = minProposerValue;
+        uint64 proposalAgeRequirement = minParticipationAge;
+        uint32 proposalSupporterRequirement = minSupporters;
+        uint256 supporterValueRequirement = minimumSupporterValue;
+
         uint64 createdAt = _toUint64(block.timestamp);
 
         uint64 preDaoEndsAt = _toUint64(block.timestamp + PRE_DAO_DURATION);
 
-        (bytes32 participationId, bytes32 snapshotId, uint64 snapshotTimestamp, uint256 eligibleValue) =
-            _lockAndValue(msg.sender, preDaoEndsAt);
+        bytes32 snapshotId;
+        uint64 snapshotTimestamp;
+        uint256 eligibleValue;
 
-        if (participationId == bytes32(0)) {
-            revert NoParticipation(msg.sender);
-        }
+        (, snapshotId, snapshotTimestamp, eligibleValue) =
+            _lockAndValue(msg.sender, preDaoEndsAt, proposalAgeRequirement);
 
-        if (eligibleValue < MIN_PROPOSER_VALUE) {
+        if (eligibleValue < proposerValueRequirement) {
             revert InsufficientProposerValue();
         }
 
@@ -146,8 +199,11 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             createdAt: createdAt,
             preDaoEndsAt: preDaoEndsAt,
             mainDaoStartsAt: 0,
+            minimumProposerValue: proposerValueRequirement,
+            minimumParticipationAge: proposalAgeRequirement,
+            requiredSupporters: proposalSupporterRequirement,
+            minimumSupporterValue: supporterValueRequirement,
             supporterCount: 0,
-            minimumSupporterValue: minimumSupporterValue,
             status: ProposalTypes.Status.PreDAO
         });
 
@@ -161,8 +217,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     // ---------------------------------------------------------------------
 
     /// @notice Registers the caller's support for an active PreDAO proposal.
-    /// @dev Each participation can support a proposal only once.
-    ///      The portfolio is locked before its individual valuation snapshot.
+    /// @dev A participation can support each proposal only once.
     function supportProposal(uint256 proposalId) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getActivePreDAO(proposalId);
 
@@ -176,7 +231,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert AlreadySupported(proposalId);
         }
 
-        (,,, uint256 eligibleValue) = _lockAndValue(msg.sender, proposal.preDaoEndsAt);
+        (,,, uint256 eligibleValue) = _lockAndValue(msg.sender, proposal.preDaoEndsAt, proposal.minimumParticipationAge);
 
         if (eligibleValue < proposal.minimumSupporterValue) {
             revert InsufficientSupporterValue();
@@ -194,7 +249,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     // ---------------------------------------------------------------------
 
     /// @notice Finalizes an ended PreDAO.
-    /// @dev Anyone may call this function after the PreDAO deadline.
+    /// @dev Anyone may call this function after the deadline.
     function finalizePreDAO(uint256 proposalId) external {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
@@ -206,7 +261,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert PreDAOStillActive(proposalId, proposal.preDaoEndsAt);
         }
 
-        if (proposal.supporterCount >= MIN_SUPPORTERS) {
+        if (proposal.supporterCount >= proposal.requiredSupporters) {
             proposal.status = ProposalTypes.Status.PreDAOPassed;
 
             proposal.mainDaoStartsAt = _toUint64(uint256(proposal.preDaoEndsAt) + MAIN_DAO_DELAY);
@@ -248,8 +303,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     }
 
     /// @dev Locks participation, creates a valuation snapshot and evaluates
-    ///      the participant using that snapshot.
-    function _lockAndValue(address participant, uint64 lockedUntil)
+    ///      the participant using that snapshot and the supplied age limit.
+    function _lockAndValue(address participant, uint64 lockedUntil, uint64 minimumParticipationAge)
         internal
         returns (bytes32 participationId, bytes32 snapshotId, uint64 snapshotTimestamp, uint256 eligibleValue)
     {
@@ -263,7 +318,9 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
         (snapshotId, snapshotTimestamp) = votingPowerAdapter.createValuationSnapshot();
 
-        eligibleValue = votingPowerAdapter.getEligibleValue(participationId, participant, snapshotTimestamp, snapshotId);
+        eligibleValue = votingPowerAdapter.getEligibleValue(
+            participationId, participant, snapshotTimestamp, snapshotId, minimumParticipationAge
+        );
     }
 
     function _getActivePreDAO(uint256 proposalId) internal view returns (ProposalTypes.Proposal storage proposal) {
