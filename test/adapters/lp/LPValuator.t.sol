@@ -128,7 +128,9 @@ contract LPValuatorTest is Test {
     }
 
     function testRejectsStalePriceFeed() public {
-        ethUsdFeed.setUpdatedAt(block.timestamp - 2 days);
+        uint256 staleTimestamp = block.timestamp - 2 days;
+
+        ethUsdFeed.setRoundData(3, 200_000_000_000, staleTimestamp, staleTimestamp, 3);
 
         vm.expectPartialRevert(LPValuator.StalePriceFeed.selector);
 
@@ -242,5 +244,21 @@ contract LPValuatorTest is Test {
         vm.expectPartialRevert(LPValuator.InvalidSnapshotPoolCount.selector);
 
         valuator.createSnapshot();
+    }
+
+    function testRejectsIncompleteOracleRound() public {
+        ethUsdFeed.setRoundData(5, 200_000_000_000, block.timestamp, block.timestamp, 4);
+
+        vm.expectPartialRevert(LPValuator.InvalidFeedRound.selector);
+
+        _createSnapshot();
+    }
+
+    function testRejectsInvalidRoundStartTimestamp() public {
+        ethUsdFeed.setRoundData(5, 200_000_000_000, 0, block.timestamp, 5);
+
+        vm.expectPartialRevert(LPValuator.InvalidFeedTimestamp.selector);
+
+        _createSnapshot();
     }
 }

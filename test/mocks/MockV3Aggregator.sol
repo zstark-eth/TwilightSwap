@@ -40,4 +40,18 @@ contract MockV3Aggregator {
     function setUpdatedAt(uint256 timestamp) external {
         _updatedAt = timestamp;
     }
+
+    function setRoundData(
+        uint80 roundId_,
+        int256 answer_,
+        uint256 startedAt_,
+        uint256 updatedAt_,
+        uint80 answeredInRound_
+    ) external {
+        _roundId = roundId_;
+        _answer = answer_;
+        _startedAt = startedAt_;
+        _updatedAt = updatedAt_;
+        _answeredInRound = answeredInRound_;
+    }
 }

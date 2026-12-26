@@ -93,6 +93,7 @@ contract LPValuator is Ownable, ILPValuator {
     error LPAmountExceedsSupply(uint256 amount, uint256 totalSupply);
     error SnapshotAlreadyExists(bytes32 snapshotId);
     error TimestampOverflow();
+    error InvalidFeedRound(address token, uint80 roundId, uint80 answeredInRound);
 
     event AssetConfigUpdated(
         address indexed token, address indexed priceFeed, uint32 maxStaleness, uint8 tokenDecimals, uint8 feedDecimals
@@ -260,8 +261,16 @@ contract LPValuator is Ownable, ILPValuator {
             return;
         }
 
-        (uint80 roundId, int256 answer,, uint256 updatedAt,) =
+        (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound) =
             IAggregatorV3PriceFeed(config.priceFeed).latestRoundData();
+
+        if (roundId == 0 || answeredInRound < roundId) {
+            revert InvalidFeedRound(token, roundId, answeredInRound);
+        }
+
+        if (startedAt == 0 || startedAt > updatedAt || updatedAt > block.timestamp) {
+            revert InvalidFeedTimestamp(token);
+        }
 
         if (answer <= 0) {
             revert InvalidFeedPrice(token);

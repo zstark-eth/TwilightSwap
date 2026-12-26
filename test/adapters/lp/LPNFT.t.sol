@@ -269,4 +269,20 @@ contract LPNFTTest is Test {
 
         portfolio.depositLP(address(fakePool), 100 ether);
     }
+
+    function testWeightedDepositTimestampRoundsUp() public {
+        uint256 tokenId = portfolio.depositLP(address(poolA), 1 ether);
+
+        uint64 firstTimestamp = portfolio.positionAt(tokenId, 0).weightedDepositTimestamp;
+
+        vm.warp(block.timestamp + 10);
+
+        portfolio.depositLP(address(poolA), 2 ether);
+
+        LPPortfolioTypes.Position memory position = portfolio.positionAt(tokenId, 0);
+
+        // 10 seconds * 2 / 3 = 6.666...
+        // The timestamp must round up to 7 seconds.
+        assertEq(position.weightedDepositTimestamp, firstTimestamp + 7);
+    }
 }

@@ -282,8 +282,9 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
             uint256 newAmount = oldAmount + amount;
 
             // Newly deposited LP has zero age.
-            uint256 timestampShift =
-                Math.mulDiv(uint256(currentTimestamp - position.weightedDepositTimestamp), amount, newAmount);
+            uint256 timestampShift = Math.mulDiv(
+                uint256(currentTimestamp - position.weightedDepositTimestamp), amount, newAmount, Math.Rounding.Ceil
+            );
 
             newWeightedTimestamp = uint64(uint256(position.weightedDepositTimestamp) + timestampShift);
 
