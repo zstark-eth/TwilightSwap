@@ -1,4 +1,3 @@
-
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.39;
 
@@ -10,15 +9,11 @@ interface IVotingPowerAdapter {
 
     /// @notice Resolves a participant to their participation identifier.
     /// @dev Returns bytes32(0) if the participant has no participation.
-    function participationIdOf(
-        address participant
-    ) external view returns (bytes32 participationId);
+    function participationIdOf(address participant) external view returns (bytes32 participationId);
 
     /// @notice Creates a valuation snapshot using this adapter's source.
     /// @dev Only the configured Governance Core may call this function.
-    function createValuationSnapshot()
-        external
-        returns (bytes32 snapshotId, uint64 valuationTimestamp);
+    function createValuationSnapshot() external returns (bytes32 snapshotId, uint64 valuationTimestamp);
 
     /// @notice Returns the eligible economic value of a participant.
     /// @dev The returned value uses 18 decimals.
@@ -33,8 +28,5 @@ interface IVotingPowerAdapter {
 
     /// @notice Locks participation through the configured source.
     /// @dev Only the authorized Governance Core may call this.
-    function lockParticipation(
-        bytes32 participationId,
-        uint64 lockedUntil
-    ) external;
+    function lockParticipation(bytes32 participationId, uint64 lockedUntil) external;
 }

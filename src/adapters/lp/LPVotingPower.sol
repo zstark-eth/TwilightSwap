@@ -27,37 +27,22 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     error InvalidParticipant();
     error NotPortfolioOwner(uint256 tokenId, address participant);
     error InvalidSnapshot(bytes32 snapshotId);
-    error SnapshotTimestampMismatch(
-        uint64 suppliedTimestamp,
-        uint64 actualTimestamp
-    );
-    error ParticipationNotLocked(
-        uint256 tokenId,
-        uint64 lockedUntil
-    );
+    error SnapshotTimestampMismatch(uint64 suppliedTimestamp, uint64 actualTimestamp);
+    error ParticipationNotLocked(uint256 tokenId, uint64 lockedUntil);
 
     event GovernanceCoreConfigured(address indexed governanceCore);
 
     modifier onlyGovernance() {
-        if (
-            governanceCore == address(0) ||
-            msg.sender != governanceCore
-        ) {
+        if (governanceCore == address(0) || msg.sender != governanceCore) {
             revert UnauthorizedGovernance();
         }
         _;
     }
 
-    constructor(
-        address portfolio_,
-        address valuator_,
-        address governanceCore_,
-        uint64 minPositionAge_
-    ) Ownable(msg.sender) {
-        if (
-            portfolio_ == address(0) ||
-            valuator_ == address(0)
-        ) {
+    constructor(address portfolio_, address valuator_, address governanceCore_, uint64 minPositionAge_)
+        Ownable(msg.sender)
+    {
+        if (portfolio_ == address(0) || valuator_ == address(0)) {
             revert ZeroAddress();
         }
 
@@ -69,10 +54,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
             revert InvalidContract(valuator_);
         }
 
-        if (
-            governanceCore_ != address(0) &&
-            governanceCore_.code.length == 0
-        ) {
+        if (governanceCore_ != address(0) && governanceCore_.code.length == 0) {
             revert InvalidGovernanceCore();
         }
 
@@ -96,18 +78,12 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
 
     /// @notice Sets Governance Core exactly once.
     /// @dev Allows deployment without a circular address dependency.
-    function setGovernanceCore(address governanceCore_)
-        external
-        onlyOwner
-    {
+    function setGovernanceCore(address governanceCore_) external onlyOwner {
         if (governanceCore != address(0)) {
             revert GovernanceCoreAlreadySet();
         }
 
-        if (
-            governanceCore_ == address(0) ||
-            governanceCore_.code.length == 0
-        ) {
+        if (governanceCore_ == address(0) || governanceCore_.code.length == 0) {
             revert InvalidGovernanceCore();
         }
 
@@ -120,19 +96,12 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     // Adapter interface
     // ---------------------------------------------------------------------
 
-    function source()
-        external
-        view
-        override
-        returns (IParticipationSource)
-    {
+    function source() external view override returns (IParticipationSource) {
         return IParticipationSource(address(portfolio));
     }
 
     /// @notice Resolves an account to its LP Portfolio NFT identifier.
-    function participationIdOf(
-        address participant
-    ) external view override returns (bytes32 participationId) {
+    function participationIdOf(address participant) external view override returns (bytes32 participationId) {
         if (participant == address(0)) {
             revert InvalidParticipant();
         }
@@ -178,14 +147,10 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
             revert InvalidSnapshot(valuationSnapshotId);
         }
 
-        uint64 actualTimestamp =
-            valuator.snapshotTimestamp(valuationSnapshotId);
+        uint64 actualTimestamp = valuator.snapshotTimestamp(valuationSnapshotId);
 
         if (valuationTimestamp != actualTimestamp) {
-            revert SnapshotTimestampMismatch(
-                valuationTimestamp,
-                actualTimestamp
-            );
+            revert SnapshotTimestampMismatch(valuationTimestamp, actualTimestamp);
         }
 
         address currentOwner = portfolio.portfolioOwner(tokenId);
@@ -194,33 +159,24 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
             revert NotPortfolioOwner(tokenId, participant);
         }
 
-        uint64 lockedUntil =
-            portfolio.participationLockedUntil(participationId);
+        uint64 lockedUntil = portfolio.participationLockedUntil(participationId);
 
         if (lockedUntil <= block.timestamp) {
             revert ParticipationNotLocked(tokenId, lockedUntil);
         }
 
-        uint64 portfolioTransferAt =
-            portfolio.lastTransferAt(tokenId);
+        uint64 portfolioTransferAt = portfolio.lastTransferAt(tokenId);
 
         uint256 count = portfolio.positionCount(tokenId);
 
         for (uint256 i; i < count; ++i) {
-            LPPortfolioTypes.Position memory position =
-                portfolio.positionAt(tokenId, i);
+            LPPortfolioTypes.Position memory position = portfolio.positionAt(tokenId, i);
 
-            if (
-                !valuator.poolIncludedInSnapshot(
-                    valuationSnapshotId,
-                    position.pool
-                )
-            ) {
+            if (!valuator.poolIncludedInSnapshot(valuationSnapshotId, position.pool)) {
                 continue;
             }
 
-            uint64 effectiveDepositTimestamp =
-                position.weightedDepositTimestamp;
+            uint64 effectiveDepositTimestamp = position.weightedDepositTimestamp;
 
             if (portfolioTransferAt > effectiveDepositTimestamp) {
                 effectiveDepositTimestamp = portfolioTransferAt;
@@ -230,18 +186,13 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
                 continue;
             }
 
-            uint256 positionAge =
-                uint256(valuationTimestamp - effectiveDepositTimestamp);
+            uint256 positionAge = uint256(valuationTimestamp - effectiveDepositTimestamp);
 
             if (positionAge < minPositionAge) {
                 continue;
             }
 
-            eligibleValue += valuator.getLPValue(
-                valuationSnapshotId,
-                position.pool,
-                position.lpAmount
-            );
+            eligibleValue += valuator.getLPValue(valuationSnapshotId, position.pool, position.lpAmount);
         }
     }
 
@@ -249,13 +200,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     // Participation locking
     // ---------------------------------------------------------------------
 
-    function lockParticipation(
-        bytes32 participationId,
-        uint64 lockedUntil
-    ) external override onlyGovernance {
-        portfolio.lockParticipation(
-            participationId,
-            lockedUntil
-        );
+    function lockParticipation(bytes32 participationId, uint64 lockedUntil) external override onlyGovernance {
+        portfolio.lockParticipation(participationId, lockedUntil);
     }
 }
