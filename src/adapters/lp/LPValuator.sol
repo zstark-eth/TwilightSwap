@@ -291,6 +291,14 @@ contract LPValuator is Ownable, ILPValuator {
         emit PriceSnapshotted(snapshotId, token, normalizedPrice, roundId, updatedAt64);
     }
 
+    function poolIncludedInSnapshot(bytes32 snapshotId, address pool) external view override returns (bool) {
+        if (!_snapshots[snapshotId].exists) {
+            revert SnapshotNotFound(snapshotId);
+        }
+
+        return _poolSnapshots[snapshotId][pool].exists;
+    }
+
     // ---------------------------------------------------------------------
     // LP valuation
     // ---------------------------------------------------------------------
