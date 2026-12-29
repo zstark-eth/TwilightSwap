@@ -62,6 +62,11 @@ contract LPVotingPowerTest is Test {
         votingPower = new LPVotingPower(address(portfolio), address(valuator), address(this));
 
         portfolio.setAdapter(address(votingPower));
+        valuator.setSnapshotCreator(address(votingPower));
+    }
+
+    function _createSnapshot() internal returns (bytes32 snapshotId) {
+        (snapshotId,) = votingPower.createValuationSnapshot();
     }
 
     function _deposit() internal returns (uint256 tokenId) {
@@ -85,7 +90,7 @@ contract LPVotingPowerTest is Test {
         _refreshFeeds();
         _lock(tokenId, 7 days);
 
-        snapshotId = valuator.createSnapshot();
+        snapshotId = _createSnapshot();
     }
 
     // ---------------------------------------------------------------------
@@ -112,7 +117,7 @@ contract LPVotingPowerTest is Test {
         _refreshFeeds();
         _lock(tokenId, 7 days);
 
-        bytes32 snapshotId = valuator.createSnapshot();
+        bytes32 snapshotId = _createSnapshot();
 
         uint256 value =
             _getEligibleValue(bytes32(tokenId), address(this), valuator.snapshotTimestamp(snapshotId), snapshotId);
@@ -154,7 +159,7 @@ contract LPVotingPowerTest is Test {
         _refreshFeeds();
         _lock(tokenId, 7 days);
 
-        bytes32 snapshotId = valuator.createSnapshot();
+        bytes32 snapshotId = _createSnapshot();
 
         uint256 value = _getEligibleValue(bytes32(tokenId), alice, valuator.snapshotTimestamp(snapshotId), snapshotId);
 
@@ -207,7 +212,7 @@ contract LPVotingPowerTest is Test {
         _refreshFeeds();
         _lock(tokenId, 1 days);
 
-        bytes32 snapshotId = valuator.createSnapshot();
+        bytes32 snapshotId = _createSnapshot();
 
         // Read the timestamp before setting the revert expectation.
         uint64 snapshotTime = valuator.snapshotTimestamp(snapshotId);
@@ -256,13 +261,14 @@ contract LPVotingPowerTest is Test {
     }
 
     function testGovernanceCanCreateSnapshotThroughAdapter() public {
-        // The adapter must own LPValuator to create snapshots.
-        valuator.transferOwnership(address(votingPower));
-
         (bytes32 snapshotId, uint64 timestamp) = votingPower.createValuationSnapshot();
 
         assertTrue(valuator.snapshotExists(snapshotId));
         assertEq(timestamp, uint64(block.timestamp));
+
+        // The adapter can create snapshots without owning the valuator.
+        assertEq(valuator.owner(), address(this));
+        assertEq(valuator.snapshotCreator(), address(votingPower));
     }
 
     function testOnlyGovernanceCanCreateSnapshotThroughAdapter() public {

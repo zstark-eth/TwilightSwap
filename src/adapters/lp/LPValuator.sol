@@ -63,6 +63,7 @@ contract LPValuator is Ownable, ILPValuator {
     }
 
     ILPPortfolio public immutable portfolio;
+    address public snapshotCreator;
 
     uint256 private _snapshotNonce;
 
@@ -94,6 +95,8 @@ contract LPValuator is Ownable, ILPValuator {
     error SnapshotAlreadyExists(bytes32 snapshotId);
     error TimestampOverflow();
     error InvalidFeedRound(address token, uint80 roundId, uint80 answeredInRound);
+    error InvalidSnapshotCreator(address creator);
+    error UnauthorizedSnapshotCreator();
 
     event AssetConfigUpdated(
         address indexed token, address indexed priceFeed, uint32 maxStaleness, uint8 tokenDecimals, uint8 feedDecimals
@@ -113,6 +116,8 @@ contract LPValuator is Ownable, ILPValuator {
         uint256 totalSupply
     );
 
+    event SnapshotCreatorUpdated(address indexed previousCreator, address indexed newCreator);
+
     event SnapshotCreated(bytes32 indexed snapshotId, uint64 createdAt, uint256 blockNumber, uint32 poolCount);
 
     constructor(address portfolio_) Ownable(msg.sender) {
@@ -120,6 +125,26 @@ contract LPValuator is Ownable, ILPValuator {
         if (portfolio_.code.length == 0) revert InvalidPortfolio();
 
         portfolio = ILPPortfolio(portfolio_);
+    }
+
+    /// @notice Configures the authorized snapshot creator.
+    /// @dev Only the owner may assign or replace the snapshot creator.
+    function setSnapshotCreator(address newSnapshotCreator) external onlyOwner {
+        if (newSnapshotCreator == address(0) || newSnapshotCreator.code.length == 0) {
+            revert InvalidSnapshotCreator(newSnapshotCreator);
+        }
+
+        address previousCreator = snapshotCreator;
+        snapshotCreator = newSnapshotCreator;
+
+        emit SnapshotCreatorUpdated(previousCreator, newSnapshotCreator);
+    }
+
+    modifier onlySnapshotCreator() {
+        if (msg.sender != snapshotCreator) {
+            revert UnauthorizedSnapshotCreator();
+        }
+        _;
     }
 
     // ---------------------------------------------------------------------
@@ -181,7 +206,7 @@ contract LPValuator is Ownable, ILPValuator {
     /// @notice Creates an immutable snapshot for every whitelisted pool.
     /// @dev Call after Main DAO registration has closed and participants
     ///      have locked their portfolios.
-    function createSnapshot() external override onlyOwner returns (bytes32 snapshotId) {
+    function createSnapshot() external override onlySnapshotCreator returns (bytes32 snapshotId) {
         uint256 poolCount = portfolio.whitelistedPoolCount();
 
         if (poolCount == 0 || poolCount > MAX_SNAPSHOT_POOLS) {

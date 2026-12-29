@@ -93,11 +93,8 @@ contract GovernanceCoreTest is Test {
         // -------------------------------------------------------------
 
         votingPower = new LPVotingPower(address(portfolio), address(valuator), address(0));
-
         portfolio.setAdapter(address(votingPower));
-
-        // Only the adapter may create valuation snapshots.
-        valuator.transferOwnership(address(votingPower));
+        valuator.setSnapshotCreator(address(votingPower));
 
         governance = new GovernanceCore(address(votingPower), MIN_SUPPORTER_VALUE);
 

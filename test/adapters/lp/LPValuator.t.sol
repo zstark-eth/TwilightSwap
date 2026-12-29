@@ -53,6 +53,8 @@ contract LPValuatorTest is Test {
 
         valuator = new LPValuator(address(portfolio));
 
+        valuator.setSnapshotCreator(address(this));
+
         valuator.setAssetConfig(address(weth), address(ethUsdFeed), 1 days);
 
         valuator.setAssetConfig(address(usdc), address(usdcUsdFeed), 1 days);
@@ -214,7 +216,7 @@ contract LPValuatorTest is Test {
     }
 
     function testRejectsUnauthorizedSnapshotCreation() public {
-        vm.expectRevert();
+        vm.expectPartialRevert(LPValuator.UnauthorizedSnapshotCreator.selector);
         vm.prank(alice);
 
         valuator.createSnapshot();
@@ -260,5 +262,33 @@ contract LPValuatorTest is Test {
         vm.expectPartialRevert(LPValuator.InvalidFeedTimestamp.selector);
 
         _createSnapshot();
+    }
+
+    function testOnlyOwnerCanChangeSnapshotCreator() public {
+        MockLPFactory replacement = new MockLPFactory();
+
+        vm.expectRevert();
+        vm.prank(alice);
+
+        valuator.setSnapshotCreator(address(replacement));
+    }
+
+    function testOwnerCanRotateSnapshotCreator() public {
+        MockLPFactory replacement = new MockLPFactory();
+
+        valuator.setSnapshotCreator(address(replacement));
+
+        assertEq(valuator.snapshotCreator(), address(replacement));
+    }
+
+    function testOwnerCanUpdateAssetConfigAfterSnapshotCreatorIsConfigured() public {
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 210_000_000_000);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        (address configuredFeed,,,,) = valuator.assetConfigs(address(weth));
+
+        assertEq(configuredFeed, address(replacementFeed));
+        assertEq(valuator.owner(), address(this));
     }
 }

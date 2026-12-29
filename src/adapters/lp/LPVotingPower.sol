@@ -101,7 +101,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     }
 
     /// @notice Creates a snapshot through the LP valuation module.
-    /// @dev LPValuator ownership must be transferred to this adapter.
+    /// @dev This adapter must be configured as LPValuator's snapshot creator.
     function createValuationSnapshot()
         external
         override
