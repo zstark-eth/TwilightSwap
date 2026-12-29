@@ -265,7 +265,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         if (proposal.supporterCount >= proposal.requiredSupporters) {
             proposal.status = ProposalTypes.Status.PreDAOPassed;
 
-            proposal.mainDaoStartsAt = _toUint64(uint256(proposal.preDaoEndsAt) + MAIN_DAO_DELAY);
+            proposal.mainDaoStartsAt = _toUint64(block.timestamp + MAIN_DAO_DELAY);
         } else {
             proposal.status = ProposalTypes.Status.PreDAOFailed;
         }

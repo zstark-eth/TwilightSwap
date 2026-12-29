@@ -553,4 +553,24 @@ contract GovernanceCoreTest is Test {
         assertEq(portfolio.configurationLockedUntil(), secondProposal.preDaoEndsAt);
         assertEq(valuator.configurationLockedUntil(), secondProposal.preDaoEndsAt);
     }
+
+    function testMainDAODelayStartsFromActualFinalizationTime() public {
+        uint256 proposalId = _createProposal();
+
+        _supportAll(proposalId, 15);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        uint64 finalizationTime = proposal.preDaoEndsAt + 12 hours;
+
+        vm.warp(finalizationTime);
+
+        governance.finalizePreDAO(proposalId);
+
+        ProposalTypes.Proposal memory finalizedProposal = governance.getProposal(proposalId);
+
+        assertEq(finalizedProposal.mainDaoStartsAt, finalizationTime + 3 days);
+
+        assertEq(uint256(finalizedProposal.status), uint256(ProposalTypes.Status.PreDAOPassed));
+    }
 }
