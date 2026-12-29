@@ -471,4 +471,86 @@ contract GovernanceCoreTest is Test {
 
         governance.finalizePreDAO(proposalId);
     }
+
+    function testProposalLocksPoolWhitelistUntilPreDAODeadline() public {
+        uint256 proposalId = _createProposal();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        uint64 deadline = proposal.preDaoEndsAt;
+
+        assertEq(portfolio.configurationLockedUntil(), deadline);
+
+        vm.expectPartialRevert(LPNFT.ConfigurationLocked.selector);
+
+        portfolio.setPoolWhitelisted(address(pool), false);
+
+        // No finalization is required to unlock configuration.
+        vm.warp(deadline);
+
+        portfolio.setPoolWhitelisted(address(pool), false);
+
+        assertFalse(portfolio.isPoolWhitelisted(address(pool)));
+    }
+
+    function testProposalLocksAssetConfigurationUntilPreDAODeadline() public {
+        uint256 proposalId = _createProposal();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 210_000_000_000);
+
+        vm.expectPartialRevert(LPValuator.ConfigurationLocked.selector);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        vm.warp(proposal.preDaoEndsAt);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        (address configuredFeed,,,,) = valuator.assetConfigs(address(weth));
+
+        assertEq(configuredFeed, address(replacementFeed));
+    }
+
+    function testProposalLocksSnapshotCreatorUntilPreDAODeadline() public {
+        _createProposal();
+
+        MockLPFactory replacement = new MockLPFactory();
+
+        vm.expectPartialRevert(LPValuator.ConfigurationLocked.selector);
+
+        valuator.setSnapshotCreator(address(replacement));
+    }
+
+    function testSecondPreDAOExtendsConfigurationLock() public {
+        address secondProposer = makeAddr("secondProposer");
+
+        // Deposit before maturity so the second proposer is eligible.
+        _depositFor(secondProposer, 250 ether);
+
+        uint256 firstProposalId = _createProposal();
+
+        ProposalTypes.Proposal memory firstProposal = governance.getProposal(firstProposalId);
+
+        uint64 firstDeadline = firstProposal.preDaoEndsAt;
+
+        // Create the second proposal 12 hours later.
+        vm.warp(block.timestamp + 12 hours);
+
+        ethUsdFeed.setAnswer(200_000_000_000);
+        usdcUsdFeed.setAnswer(100_000_000);
+
+        vm.prank(secondProposer);
+
+        uint256 secondProposalId =
+            governance.createProposal(keccak256("Second proposal"), "ipfs://twilight-proposal-002");
+
+        ProposalTypes.Proposal memory secondProposal = governance.getProposal(secondProposalId);
+
+        assertGt(secondProposal.preDaoEndsAt, firstDeadline);
+
+        assertEq(portfolio.configurationLockedUntil(), secondProposal.preDaoEndsAt);
+        assertEq(valuator.configurationLockedUntil(), secondProposal.preDaoEndsAt);
+    }
 }

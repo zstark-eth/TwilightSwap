@@ -19,4 +19,6 @@ interface IVotingPowerAdapter {
     ) external view returns (uint256 eligibleValue);
 
     function lockParticipation(bytes32 participationId, uint64 lockedUntil) external;
+
+    function lockConfigurationUntil(uint64 lockedUntil) external;
 }

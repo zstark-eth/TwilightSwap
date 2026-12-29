@@ -73,6 +73,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     error PortfolioIndexInconsistent(address account, uint256 tokenId);
     error InvalidLockTimestamp();
     error TimestampOverflow();
+    error ConfigurationLocked(uint64 lockedUntil);
 
     event AdapterConfigured(address indexed adapter);
 
@@ -110,6 +111,25 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
         factory = ILPFactoryRegistry(factory_);
     }
 
+    uint64 public configurationLockedUntil;
+
+    event ConfigurationLockExtended(uint64 lockedUntil);
+
+    function lockConfigurationUntil(uint64 lockedUntil) external override onlyAdapter {
+        if (lockedUntil <= block.timestamp) revert InvalidLockTimestamp();
+
+        if (lockedUntil > configurationLockedUntil) {
+            configurationLockedUntil = lockedUntil;
+            emit ConfigurationLockExtended(lockedUntil);
+        }
+    }
+
+    function _requireConfigurationUnlocked() internal view {
+        if (block.timestamp < configurationLockedUntil) {
+            revert ConfigurationLocked(configurationLockedUntil);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Configuration
     // ---------------------------------------------------------------------
@@ -130,6 +150,7 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     /// @dev Ownership should be transferred to Governance after deployment.
     function setPoolWhitelisted(address pool, bool isWhitelisted) external override onlyOwner {
         if (pool == address(0)) revert ZeroAddress();
+        _requireConfigurationUnlocked();
 
         bool currentlyWhitelisted = isPoolWhitelisted[pool];
 

@@ -127,12 +127,37 @@ contract LPValuator is Ownable, ILPValuator {
         portfolio = ILPPortfolio(portfolio_);
     }
 
+    uint64 public configurationLockedUntil;
+
+    error ConfigurationLocked(uint64 lockedUntil);
+    error InvalidConfigurationLockTimestamp();
+
+    event ConfigurationLockExtended(uint64 lockedUntil);
+
+    function lockConfigurationUntil(uint64 lockedUntil) external override onlySnapshotCreator {
+        if (lockedUntil <= block.timestamp) {
+            revert InvalidConfigurationLockTimestamp();
+        }
+
+        if (lockedUntil > configurationLockedUntil) {
+            configurationLockedUntil = lockedUntil;
+            emit ConfigurationLockExtended(lockedUntil);
+        }
+    }
+
+    function _requireConfigurationUnlocked() internal view {
+        if (block.timestamp < configurationLockedUntil) {
+            revert ConfigurationLocked(configurationLockedUntil);
+        }
+    }
+
     /// @notice Configures the authorized snapshot creator.
     /// @dev Only the owner may assign or replace the snapshot creator.
     function setSnapshotCreator(address newSnapshotCreator) external onlyOwner {
         if (newSnapshotCreator == address(0) || newSnapshotCreator.code.length == 0) {
             revert InvalidSnapshotCreator(newSnapshotCreator);
         }
+        _requireConfigurationUnlocked();
 
         address previousCreator = snapshotCreator;
         snapshotCreator = newSnapshotCreator;
@@ -157,7 +182,7 @@ contract LPValuator is Ownable, ILPValuator {
     function setAssetConfig(address token, address priceFeed, uint32 maxStaleness) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
         if (token.code.length == 0) revert InvalidAsset(token);
-
+        _requireConfigurationUnlocked();
         if (priceFeed == address(0) || priceFeed.code.length == 0) {
             revert InvalidPriceFeed(priceFeed);
         }

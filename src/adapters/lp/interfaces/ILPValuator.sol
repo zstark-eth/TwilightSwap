@@ -13,5 +13,7 @@ interface ILPValuator {
     /// @notice Returns the USD value of an LP position at a snapshot.
     /// @dev 18 decimals. 1e18 represents 1 USD.
     function getLPValue(bytes32 snapshotId, address pool, uint256 lpAmount) external view returns (uint256 valueUsd);
+
+    function lockConfigurationUntil(uint64 lockedUntil) external;
 }
 

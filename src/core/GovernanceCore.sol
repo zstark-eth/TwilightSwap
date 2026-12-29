@@ -180,6 +180,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         bytes32 snapshotId;
         uint64 snapshotTimestamp;
         uint256 eligibleValue;
+        votingPowerAdapter.lockConfigurationUntil(preDaoEndsAt);
 
         (, snapshotId, snapshotTimestamp, eligibleValue) =
             _lockAndValue(msg.sender, preDaoEndsAt, proposalAgeRequirement);

@@ -298,4 +298,38 @@ contract LPVotingPowerTest is Test {
     ) internal view returns (uint256) {
         return votingPower.getEligibleValue(participationId, participant, valuationTimestamp, snapshotId, MIN_AGE);
     }
+
+    function testGovernanceCanLockConfigurationInBothModules() public {
+        uint64 deadline = uint64(block.timestamp + 1 days);
+
+        votingPower.lockConfigurationUntil(deadline);
+
+        assertEq(portfolio.configurationLockedUntil(), deadline);
+        assertEq(valuator.configurationLockedUntil(), deadline);
+    }
+
+    function testOnlyGovernanceCanLockConfiguration() public {
+        uint64 deadline = uint64(block.timestamp + 1 days);
+
+        vm.expectPartialRevert(LPVotingPower.UnauthorizedGovernance.selector);
+
+        vm.prank(alice);
+
+        votingPower.lockConfigurationUntil(deadline);
+    }
+
+    function testConfigurationLockExtensionUsesLongestDeadline() public {
+        uint64 firstDeadline = uint64(block.timestamp + 5 days);
+        uint64 extendedDeadline = uint64(block.timestamp + 10 days);
+        uint64 shorterDeadline = uint64(block.timestamp + 2 days);
+
+        votingPower.lockConfigurationUntil(firstDeadline);
+
+        votingPower.lockConfigurationUntil(extendedDeadline);
+
+        votingPower.lockConfigurationUntil(shorterDeadline);
+
+        assertEq(portfolio.configurationLockedUntil(), extendedDeadline);
+        assertEq(valuator.configurationLockedUntil(), extendedDeadline);
+    }
 }

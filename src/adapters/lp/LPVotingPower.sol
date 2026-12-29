@@ -63,6 +63,11 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         }
     }
 
+    function lockConfigurationUntil(uint64 lockedUntil) external override onlyGovernance {
+        portfolio.lockConfigurationUntil(lockedUntil);
+        valuator.lockConfigurationUntil(lockedUntil);
+    }
+
     // ---------------------------------------------------------------------
     // Configuration
     // ---------------------------------------------------------------------

@@ -291,4 +291,54 @@ contract LPValuatorTest is Test {
         assertEq(configuredFeed, address(replacementFeed));
         assertEq(valuator.owner(), address(this));
     }
+
+    function testOnlySnapshotCreatorCanLockConfiguration() public {
+        vm.expectPartialRevert(LPValuator.UnauthorizedSnapshotCreator.selector);
+
+        vm.prank(alice);
+
+        valuator.lockConfigurationUntil(uint64(block.timestamp + 1 days));
+    }
+
+    function testConfigurationLockBlocksAssetConfigUntilDeadline() public {
+        uint64 deadline = uint64(block.timestamp + 1 days);
+
+        valuator.lockConfigurationUntil(deadline);
+
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 210_000_000_000);
+
+        vm.expectPartialRevert(LPValuator.ConfigurationLocked.selector);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        vm.warp(deadline);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        (address configuredFeed,,,,) = valuator.assetConfigs(address(weth));
+
+        assertEq(configuredFeed, address(replacementFeed));
+    }
+
+    function testConfigurationLockBlocksSnapshotCreatorRotation() public {
+        uint64 deadline = uint64(block.timestamp + 1 days);
+
+        valuator.lockConfigurationUntil(deadline);
+
+        MockLPFactory replacement = new MockLPFactory();
+
+        vm.expectPartialRevert(LPValuator.ConfigurationLocked.selector);
+
+        valuator.setSnapshotCreator(address(replacement));
+    }
+
+    function testConfigurationLockCannotBeShortened() public {
+        uint64 firstDeadline = uint64(block.timestamp + 10 days);
+        uint64 shorterDeadline = uint64(block.timestamp + 5 days);
+
+        valuator.lockConfigurationUntil(firstDeadline);
+        valuator.lockConfigurationUntil(shorterDeadline);
+
+        assertEq(valuator.configurationLockedUntil(), firstDeadline);
+    }
 }

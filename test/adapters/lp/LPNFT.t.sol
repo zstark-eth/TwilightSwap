@@ -285,4 +285,43 @@ contract LPNFTTest is Test {
         // The timestamp must round up to 7 seconds.
         assertEq(position.weightedDepositTimestamp, firstTimestamp + 7);
     }
+
+    function testOnlyAdapterCanLockConfiguration() public {
+        vm.expectPartialRevert(LPNFT.UnauthorizedAdapter.selector);
+
+        portfolio.lockConfigurationUntil(uint64(block.timestamp + 1 days));
+    }
+
+    function testConfigurationLockBlocksWhitelistChangesUntilDeadline() public {
+        portfolio.setAdapter(address(this));
+
+        uint64 deadline = uint64(block.timestamp + 1 days);
+
+        portfolio.lockConfigurationUntil(deadline);
+
+        assertEq(portfolio.configurationLockedUntil(), deadline);
+
+        vm.expectPartialRevert(LPNFT.ConfigurationLocked.selector);
+
+        portfolio.setPoolWhitelisted(address(poolA), false);
+
+        // Configuration unlocks automatically at the exact deadline.
+        vm.warp(deadline);
+
+        portfolio.setPoolWhitelisted(address(poolA), false);
+
+        assertFalse(portfolio.isPoolWhitelisted(address(poolA)));
+    }
+
+    function testConfigurationLockCannotBeShortened() public {
+        portfolio.setAdapter(address(this));
+
+        uint64 firstDeadline = uint64(block.timestamp + 10 days);
+        uint64 shorterDeadline = uint64(block.timestamp + 5 days);
+
+        portfolio.lockConfigurationUntil(firstDeadline);
+        portfolio.lockConfigurationUntil(shorterDeadline);
+
+        assertEq(portfolio.configurationLockedUntil(), firstDeadline);
+    }
 }
