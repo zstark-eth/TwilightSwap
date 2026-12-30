@@ -10,10 +10,34 @@ import {ILPValuator} from "./interfaces/ILPValuator.sol";
 import {LPPortfolioTypes} from "./LPPortfolioTypes.sol";
 
 contract LPVotingPower is Ownable, IVotingPowerAdapter {
+    uint256 public constant MAX_PARTICIPATION_SNAPSHOT_POSITIONS = 20;
+
     ILPPortfolio public immutable portfolio;
     ILPValuator public immutable valuator;
 
     address public governanceCore;
+
+    struct ParticipationSnapshot {
+        bytes32 participationId;
+        address participant;
+        bytes32 snapshotLockId;
+        uint64 capturedAt;
+        uint64 portfolioTransferAt;
+        uint64 minimumParticipationAge;
+        uint32 positionCount;
+        bool exists;
+        bool finalized;
+        uint256 eligibleValue;
+    }
+
+    mapping(bytes32 participationSnapshotId => ParticipationSnapshot snapshot) private _participationSnapshots;
+
+    mapping(bytes32 participationSnapshotId => LPPortfolioTypes.Position[] positions) private
+        _participationSnapshotPositions;
+
+    mapping(bytes32 snapshotLockId => bytes32 participationSnapshotId) private _participationSnapshotByLockId;
+
+    uint256 private _participationSnapshotNonce;
 
     error ZeroAddress();
     error InvalidContract(address target);
@@ -28,7 +52,30 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     error ParticipationNotLocked(uint256 tokenId, uint64 lockedUntil);
     error InvalidMinimumParticipationAge();
 
+    error InvalidSnapshotLockId();
+    error ParticipationSnapshotLockAlreadyUsed(bytes32 snapshotLockId);
+    error ParticipationSnapshotNotFound(bytes32 participationSnapshotId);
+    error ParticipationSnapshotAlreadyFinalized(bytes32 participationSnapshotId);
+    error InvalidParticipationSnapshotPositionCount(uint256 count);
+    error InvalidParticipationSnapshotPositionIndex(uint256 index);
+    error ParticipationSnapshotOwnershipChanged(uint256 tokenId, address expectedOwner, address actualOwner);
+    error ValuationSnapshotBeforeParticipationSnapshot(uint64 valuationTimestamp, uint64 capturedAt);
+    error TimestampOverflow();
+
     event GovernanceCoreConfigured(address indexed governanceCore);
+
+    event ParticipationSnapshotCreated(
+        bytes32 indexed participationSnapshotId,
+        bytes32 indexed participationId,
+        address indexed participant,
+        bytes32 snapshotLockId,
+        uint64 capturedAt,
+        uint32 positionCount
+    );
+
+    event ParticipationSnapshotFinalized(
+        bytes32 indexed participationSnapshotId, bytes32 indexed valuationSnapshotId, uint256 eligibleValue
+    );
 
     modifier onlyGovernance() {
         if (governanceCore == address(0) || msg.sender != governanceCore) {
@@ -63,11 +110,6 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         }
     }
 
-    function lockConfigurationUntil(uint64 lockedUntil) external override onlyGovernance {
-        portfolio.lockConfigurationUntil(lockedUntil);
-        valuator.lockConfigurationUntil(lockedUntil);
-    }
-
     // ---------------------------------------------------------------------
     // Configuration
     // ---------------------------------------------------------------------
@@ -88,8 +130,13 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         emit GovernanceCoreConfigured(governanceCore_);
     }
 
+    function lockConfigurationUntil(uint64 lockedUntil) external override onlyGovernance {
+        portfolio.lockConfigurationUntil(lockedUntil);
+        valuator.lockConfigurationUntil(lockedUntil);
+    }
+
     // ---------------------------------------------------------------------
-    // Adapter interface
+    // Adapter source
     // ---------------------------------------------------------------------
 
     function source() external view override returns (IParticipationSource) {
@@ -105,8 +152,18 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         return bytes32(portfolio.portfolioOf(participant));
     }
 
-    /// @notice Creates a snapshot through the LP valuation module.
-    /// @dev This adapter must be configured as LPValuator's snapshot creator.
+    // ---------------------------------------------------------------------
+    // Configuration and valuation snapshots
+    // ---------------------------------------------------------------------
+
+    /// @notice Captures the current whitelist and asset configuration.
+    /// @dev Main DAO uses this before participant registration begins.
+    function createConfigurationSnapshot() external override onlyGovernance returns (bytes32 configurationSnapshotId) {
+        return valuator.createConfigurationSnapshot();
+    }
+
+    /// @notice Creates a valuation snapshot using the current configuration.
+    /// @dev Retained for PreDAO and existing integrations.
     function createValuationSnapshot()
         external
         override
@@ -117,12 +174,24 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         valuationTimestamp = valuator.snapshotTimestamp(snapshotId);
     }
 
+    /// @notice Creates a valuation snapshot from a frozen configuration.
+    /// @dev Main DAO uses this after registration closes.
+    function createValuationSnapshot(bytes32 configurationSnapshotId)
+        external
+        override
+        onlyGovernance
+        returns (bytes32 snapshotId, uint64 valuationTimestamp)
+    {
+        snapshotId = valuator.createSnapshot(configurationSnapshotId);
+        valuationTimestamp = valuator.snapshotTimestamp(snapshotId);
+    }
+
     // ---------------------------------------------------------------------
-    // Voting power valuation
+    // Legacy voting power valuation
     // ---------------------------------------------------------------------
 
-    /// @notice Returns the eligible economic value of a portfolio.
-    /// @dev The result is denominated in USD with 18 decimals.
+    /// @notice Returns the eligible economic value of a current portfolio.
+    /// @dev Used by PreDAO. Main DAO uses immutable participation snapshots.
     function getEligibleValue(
         bytes32 participationId,
         address participant,
@@ -198,10 +267,219 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     }
 
     // ---------------------------------------------------------------------
+    // Immutable participation snapshots
+    // ---------------------------------------------------------------------
+
+    /// @notice Captures a participant's LP positions and permanently locks the portfolio.
+    /// @dev The lock is scoped to one proposal participation and must be released
+    ///      by finalizeParticipationSnapshot after valuation.
+    function createParticipationSnapshot(
+        bytes32 participationId,
+        address participant,
+        bytes32 snapshotLockId,
+        uint64 minimumParticipationAge
+    ) external override onlyGovernance returns (bytes32 participationSnapshotId, uint64 capturedAt) {
+        uint256 tokenId = uint256(participationId);
+
+        if (tokenId == 0) {
+            revert InvalidParticipationId();
+        }
+
+        if (participant == address(0)) {
+            revert InvalidParticipant();
+        }
+
+        if (snapshotLockId == bytes32(0)) {
+            revert InvalidSnapshotLockId();
+        }
+
+        if (minimumParticipationAge == 0) {
+            revert InvalidMinimumParticipationAge();
+        }
+
+        if (_participationSnapshotByLockId[snapshotLockId] != bytes32(0)) {
+            revert ParticipationSnapshotLockAlreadyUsed(snapshotLockId);
+        }
+
+        address currentOwner = portfolio.portfolioOwner(tokenId);
+
+        if (currentOwner != participant || portfolio.portfolioOf(participant) != tokenId) {
+            revert NotPortfolioOwner(tokenId, participant);
+        }
+
+        // Create the persistent lock before reading portfolio state.
+        // Any subsequent revert rolls this lock back atomically.
+        portfolio.lockParticipationForSnapshot(participationId, snapshotLockId);
+
+        capturedAt = _toUint64(block.timestamp);
+
+        uint64 portfolioTransferAt = portfolio.lastTransferAt(tokenId);
+
+        uint256 positionCount = portfolio.positionCount(tokenId);
+
+        if (positionCount > MAX_PARTICIPATION_SNAPSHOT_POSITIONS) {
+            revert InvalidParticipationSnapshotPositionCount(positionCount);
+        }
+
+        uint256 nonce = ++_participationSnapshotNonce;
+
+        participationSnapshotId =
+            keccak256(abi.encode(block.chainid, address(this), nonce, participationId, snapshotLockId, capturedAt));
+
+        _participationSnapshots[participationSnapshotId] = ParticipationSnapshot({
+            participationId: participationId,
+            participant: participant,
+            snapshotLockId: snapshotLockId,
+            capturedAt: capturedAt,
+            portfolioTransferAt: portfolioTransferAt,
+            minimumParticipationAge: minimumParticipationAge,
+            positionCount: uint32(positionCount),
+            exists: true,
+            finalized: false,
+            eligibleValue: 0
+        });
+
+        _participationSnapshotByLockId[snapshotLockId] = participationSnapshotId;
+
+        for (uint256 i; i < positionCount; ++i) {
+            LPPortfolioTypes.Position memory position = portfolio.positionAt(tokenId, i);
+
+            _participationSnapshotPositions[participationSnapshotId].push(position);
+        }
+
+        emit ParticipationSnapshotCreated(
+            participationSnapshotId, participationId, participant, snapshotLockId, capturedAt, uint32(positionCount)
+        );
+    }
+
+    /// @notice Values a frozen participation snapshot and releases its specific portfolio lock.
+    /// @dev Eligibility age is evaluated at capturedAt, not at valuation time.
+    ///      The saved positions remain available after the lock is released.
+    function finalizeParticipationSnapshot(bytes32 participationSnapshotId, bytes32 valuationSnapshotId)
+        external
+        override
+        onlyGovernance
+        returns (uint256 eligibleValue)
+    {
+        ParticipationSnapshot storage snapshot = _participationSnapshots[participationSnapshotId];
+
+        if (!snapshot.exists) {
+            revert ParticipationSnapshotNotFound(participationSnapshotId);
+        }
+
+        if (snapshot.finalized) {
+            revert ParticipationSnapshotAlreadyFinalized(participationSnapshotId);
+        }
+
+        if (!valuator.snapshotExists(valuationSnapshotId)) {
+            revert InvalidSnapshot(valuationSnapshotId);
+        }
+
+        uint64 valuationTimestamp = valuator.snapshotTimestamp(valuationSnapshotId);
+
+        if (valuationTimestamp < snapshot.capturedAt) {
+            revert ValuationSnapshotBeforeParticipationSnapshot(valuationTimestamp, snapshot.capturedAt);
+        }
+
+        uint256 tokenId = uint256(snapshot.participationId);
+
+        address currentOwner = portfolio.portfolioOwner(tokenId);
+
+        if (currentOwner != snapshot.participant || portfolio.portfolioOf(snapshot.participant) != tokenId) {
+            revert ParticipationSnapshotOwnershipChanged(tokenId, snapshot.participant, currentOwner);
+        }
+
+        LPPortfolioTypes.Position[] storage savedPositions = _participationSnapshotPositions[participationSnapshotId];
+
+        for (uint256 i; i < savedPositions.length; ++i) {
+            LPPortfolioTypes.Position storage position = savedPositions[i];
+
+            // Transfer age applies to every position in the portfolio.
+            uint64 effectiveDepositTimestamp = position.weightedDepositTimestamp;
+
+            if (snapshot.portfolioTransferAt > effectiveDepositTimestamp) {
+                effectiveDepositTimestamp = snapshot.portfolioTransferAt;
+            }
+
+            // Maturity is fixed at the participant's registration time.
+            if (snapshot.capturedAt < effectiveDepositTimestamp) {
+                continue;
+            }
+
+            uint256 positionAge = uint256(snapshot.capturedAt - effectiveDepositTimestamp);
+
+            if (positionAge < snapshot.minimumParticipationAge) {
+                continue;
+            }
+
+            // Pool membership is evaluated against the common valuation snapshot.
+            if (!valuator.poolIncludedInSnapshot(valuationSnapshotId, position.pool)) {
+                continue;
+            }
+
+            eligibleValue += valuator.getLPValue(valuationSnapshotId, position.pool, position.lpAmount);
+        }
+
+        // Release only this participation's lock. Other proposal locks remain active.
+        portfolio.releaseParticipationSnapshotLock(snapshot.participationId, snapshot.snapshotLockId);
+
+        snapshot.eligibleValue = eligibleValue;
+        snapshot.finalized = true;
+
+        emit ParticipationSnapshotFinalized(participationSnapshotId, valuationSnapshotId, eligibleValue);
+    }
+
+    // ---------------------------------------------------------------------
+    // Participation snapshot views
+    // ---------------------------------------------------------------------
+
+    function getParticipationSnapshot(bytes32 participationSnapshotId)
+        external
+        view
+        returns (ParticipationSnapshot memory)
+    {
+        ParticipationSnapshot memory snapshot = _participationSnapshots[participationSnapshotId];
+
+        if (!snapshot.exists) {
+            revert ParticipationSnapshotNotFound(participationSnapshotId);
+        }
+
+        return snapshot;
+    }
+
+    function getParticipationSnapshotPosition(bytes32 participationSnapshotId, uint256 index)
+        external
+        view
+        returns (LPPortfolioTypes.Position memory)
+    {
+        if (!_participationSnapshots[participationSnapshotId].exists) {
+            revert ParticipationSnapshotNotFound(participationSnapshotId);
+        }
+
+        if (index >= _participationSnapshotPositions[participationSnapshotId].length) {
+            revert InvalidParticipationSnapshotPositionIndex(index);
+        }
+
+        return _participationSnapshotPositions[participationSnapshotId][index];
+    }
+
+    // ---------------------------------------------------------------------
     // Participation locking
     // ---------------------------------------------------------------------
 
     function lockParticipation(bytes32 participationId, uint64 lockedUntil) external override onlyGovernance {
         portfolio.lockParticipation(participationId, lockedUntil);
+    }
+
+    // ---------------------------------------------------------------------
+    // Internal helpers
+    // ---------------------------------------------------------------------
+
+    function _toUint64(uint256 value) internal pure returns (uint64) {
+        if (value > type(uint64).max) {
+            revert TimestampOverflow();
+        }
+
+        return uint64(value);
     }
 }

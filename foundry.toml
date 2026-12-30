@@ -4,6 +4,8 @@ test = "test"
 script = "script"
 out = "out"
 libs = ["lib"]
-
+fs_permissions = [
+    { access = "read", path = "./circuits/target" }
+]
 solc = "0.8.39"
 auto_detect_solc = false

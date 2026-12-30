@@ -16,6 +16,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
     // Safety bounds for future DAO-controlled configuration.
     uint32 public constant MAX_CONFIGURABLE_SUPPORTERS = 1_000;
+    uint32 public constant MAX_MAIN_DAO_PARTICIPANTS = 1_000;
+    uint32 public constant MAX_FINALIZATION_BATCH_SIZE = 20;
 
     uint64 public constant PRE_DAO_DURATION = 1 days;
     uint64 public constant MAIN_DAO_DELAY = 3 days;
@@ -36,6 +38,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     mapping(
         uint256 proposalId => mapping(bytes32 participationId => ProposalTypes.MainDAORegistration registration)
     ) private _mainDAORegistrations;
+
+    mapping(uint256 proposalId => bytes32[] participationIds) private _mainDAORegistrationParticipationIds;
 
     mapping(address proposer => uint64 timestamp) public lastProposalCreatedAt;
 
@@ -61,6 +65,9 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     error InvalidGovernanceExecutor();
     error UnauthorizedGovernanceExecutor();
     error InvalidGovernanceParameters();
+    error TooManyMainDAOParticipants(uint256 maximum);
+    error InvalidFinalizationBatchSize(uint256 requested, uint256 maximum);
+    error RegistrationFinalizationNotActive(uint256 proposalId);
 
     event ProposalCreated(
         uint256 indexed proposalId,
@@ -84,18 +91,40 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     );
 
     event MainDAORegistrationStarted(
-        uint256 indexed proposalId, bytes32 indexed snapshotId, uint64 snapshotTimestamp, uint64 registrationEndsAt
+        uint256 indexed proposalId,
+        bytes32 indexed configurationSnapshotId,
+        uint64 registrationStartedAt,
+        uint64 registrationEndsAt
     );
 
     event MainDAOParticipantRegistered(
         uint256 indexed proposalId,
         bytes32 indexed participationId,
         address indexed participant,
-        uint256 eligibleValue,
+        bytes32 participationSnapshotId,
+        uint64 registeredAt,
         uint32 registeredParticipantCount
     );
 
+    event MainDAOValuationSnapshotCreated(
+        uint256 indexed proposalId, bytes32 indexed snapshotId, uint64 snapshotTimestamp
+    );
+
     event MainDAORegistrationClosed(uint256 indexed proposalId, uint32 registeredParticipantCount);
+
+    event MainDAORegistrationFinalizationProgress(
+        uint256 indexed proposalId,
+        uint32 finalizedParticipantCount,
+        uint32 registeredParticipantCount,
+        uint32 eligibleParticipantCount
+    );
+
+    event MainDAORegistrationFinalized(
+        uint256 indexed proposalId,
+        bytes32 indexed valuationSnapshotId,
+        uint32 registeredParticipantCount,
+        uint32 eligibleParticipantCount
+    );
 
     constructor(address votingPowerAdapter_, uint256 initialMinimumSupporterValue_) Ownable(msg.sender) {
         if (votingPowerAdapter_ == address(0) || votingPowerAdapter_.code.length == 0) {
@@ -222,6 +251,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             metadataURI: metadataURI,
             proposerSnapshotId: snapshotId,
             proposerSnapshotTimestamp: snapshotTimestamp,
+            mainDaoConfigurationSnapshotId: bytes32(0),
             mainDaoSnapshotId: bytes32(0),
             mainDaoSnapshotTimestamp: 0,
             createdAt: createdAt,
@@ -235,6 +265,9 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             minimumSupporterValue: supporterValueRequirement,
             supporterCount: 0,
             registeredParticipantCount: 0,
+            finalizedParticipantCount: 0,
+            eligibleParticipantCount: 0,
+            finalizationCursor: 0,
             status: ProposalTypes.Status.PreDAO
         });
 
@@ -308,8 +341,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     // Main DAO registration
     // ---------------------------------------------------------------------
 
-    /// @notice Opens Main DAO registration and creates its shared valuation snapshot.
-    /// @dev Anyone may start registration after the proposal's Main DAO delay.
+    /// @notice Opens Main DAO registration and freezes pool/feed configuration.
+    /// @dev The valuation snapshot is intentionally deferred until registration closes.
     function startMainDAORegistration(uint256 proposalId) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
@@ -321,22 +354,23 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert MainDAOStartNotReached(proposal.mainDaoStartsAt);
         }
 
-        (bytes32 snapshotId, uint64 snapshotTimestamp) = votingPowerAdapter.createValuationSnapshot();
+        bytes32 configurationSnapshotId = votingPowerAdapter.createConfigurationSnapshot();
 
         uint64 registrationStartedAt = _toUint64(block.timestamp);
         uint64 registrationEndsAt = _toUint64(block.timestamp + MAIN_DAO_REGISTRATION_DURATION);
 
-        proposal.mainDaoSnapshotId = snapshotId;
-        proposal.mainDaoSnapshotTimestamp = snapshotTimestamp;
+        proposal.mainDaoConfigurationSnapshotId = configurationSnapshotId;
+        proposal.mainDaoSnapshotId = bytes32(0);
+        proposal.mainDaoSnapshotTimestamp = 0;
         proposal.mainDaoRegistrationStartedAt = registrationStartedAt;
         proposal.mainDaoRegistrationEndsAt = registrationEndsAt;
         proposal.status = ProposalTypes.Status.MainDAORegistration;
 
-        emit MainDAORegistrationStarted(proposalId, snapshotId, snapshotTimestamp, registrationEndsAt);
+        emit MainDAORegistrationStarted(proposalId, configurationSnapshotId, registrationStartedAt, registrationEndsAt);
     }
 
-    /// @notice Registers the caller's portfolio for Main DAO participation.
-    /// @dev Eligibility is evaluated against the proposal's shared snapshot.
+    /// @notice Registers the caller and captures an immutable LP portfolio snapshot.
+    /// @dev Economic eligibility is evaluated only after registration closes.
     function registerForMainDAO(uint256 proposalId) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
@@ -345,6 +379,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
                 || block.timestamp >= proposal.mainDaoRegistrationEndsAt
         ) {
             revert RegistrationNotActive(proposalId);
+        }
+
+        if (proposal.registeredParticipantCount >= MAX_MAIN_DAO_PARTICIPANTS) {
+            revert TooManyMainDAOParticipants(MAX_MAIN_DAO_PARTICIPANTS);
         }
 
         bytes32 participationId = votingPowerAdapter.participationIdOf(msg.sender);
@@ -359,36 +397,42 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert AlreadyRegisteredForMainDAO(proposalId, participationId);
         }
 
-        // Lock the portfolio through the registration window.
-        votingPowerAdapter.lockParticipation(participationId, proposal.mainDaoRegistrationEndsAt);
-
-        uint256 eligibleValue = votingPowerAdapter.getEligibleValue(
-            participationId,
-            msg.sender,
-            proposal.mainDaoSnapshotTimestamp,
-            proposal.mainDaoSnapshotId,
-            proposal.minimumParticipationAge
+        // Every Proposal gets an independent permanent lock for this portfolio.
+        bytes32 snapshotLockId = keccak256(
+            abi.encode(
+                keccak256("TWILIGHT_MAIN_DAO_PARTICIPATION"), address(this), block.chainid, proposalId, participationId
+            )
         );
 
-        if (eligibleValue < proposal.minimumSupporterValue) {
-            revert InsufficientRegistrationValue(eligibleValue, proposal.minimumSupporterValue);
-        }
+        (bytes32 participationSnapshotId, uint64 capturedAt) = votingPowerAdapter.createParticipationSnapshot(
+            participationId, msg.sender, snapshotLockId, proposal.minimumParticipationAge
+        );
 
         registration.participant = msg.sender;
-        registration.eligibleValue = eligibleValue;
-        registration.registeredAt = _toUint64(block.timestamp);
+        registration.participationSnapshotId = participationSnapshotId;
+        registration.eligibleValue = 0;
+        registration.registeredAt = capturedAt;
         registration.registered = true;
+        registration.finalized = false;
+        registration.eligible = false;
+
+        _mainDAORegistrationParticipationIds[proposalId].push(participationId);
 
         proposal.registeredParticipantCount += 1;
 
         emit MainDAOParticipantRegistered(
-            proposalId, participationId, msg.sender, eligibleValue, proposal.registeredParticipantCount
+            proposalId,
+            participationId,
+            msg.sender,
+            participationSnapshotId,
+            capturedAt,
+            proposal.registeredParticipantCount
         );
     }
 
-    /// @notice Closes Main DAO registration after its deadline.
-    /// @dev Anyone may close registration. This does not start voting.
-    function closeMainDAORegistration(uint256 proposalId) external {
+    /// @notice Closes registration and creates one common valuation snapshot.
+    /// @dev The frozen configuration is used even if the current whitelist or feeds changed.
+    function closeMainDAORegistration(uint256 proposalId) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
         if (proposal.status != ProposalTypes.Status.MainDAORegistration) {
@@ -399,9 +443,95 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert RegistrationStillActive(proposal.mainDaoRegistrationEndsAt);
         }
 
+        (bytes32 valuationSnapshotId, uint64 valuationTimestamp) =
+            votingPowerAdapter.createValuationSnapshot(proposal.mainDaoConfigurationSnapshotId);
+
+        proposal.mainDaoSnapshotId = valuationSnapshotId;
+        proposal.mainDaoSnapshotTimestamp = valuationTimestamp;
         proposal.status = ProposalTypes.Status.MainDAORegistrationClosed;
 
+        emit MainDAOValuationSnapshotCreated(proposalId, valuationSnapshotId, valuationTimestamp);
+
         emit MainDAORegistrationClosed(proposalId, proposal.registeredParticipantCount);
+
+        // An empty registration has nothing to finalize.
+        if (proposal.registeredParticipantCount == 0) {
+            proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
+
+            emit MainDAORegistrationFinalized(proposalId, valuationSnapshotId, 0, 0);
+        }
+    }
+
+    /// @notice Finalizes a bounded batch of registered participants.
+    /// @dev Anyone may process the next batch. Each participant's snapshot lock
+    ///      is released only after its economic value has been evaluated.
+    function finalizeMainDAORegistration(uint256 proposalId, uint32 maxParticipants) external nonReentrant {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
+
+        if (
+            proposal.status != ProposalTypes.Status.MainDAORegistrationClosed
+                && proposal.status != ProposalTypes.Status.MainDAORegistrationFinalizing
+        ) {
+            revert RegistrationFinalizationNotActive(proposalId);
+        }
+
+        if (maxParticipants == 0 || maxParticipants > MAX_FINALIZATION_BATCH_SIZE) {
+            revert InvalidFinalizationBatchSize(maxParticipants, MAX_FINALIZATION_BATCH_SIZE);
+        }
+
+        uint256 totalParticipants = proposal.registeredParticipantCount;
+        uint256 startIndex = proposal.finalizationCursor;
+        uint256 endIndex = startIndex + maxParticipants;
+
+        if (endIndex > totalParticipants) {
+            endIndex = totalParticipants;
+        }
+
+        proposal.status = ProposalTypes.Status.MainDAORegistrationFinalizing;
+
+        for (uint256 i = startIndex; i < endIndex; ++i) {
+            bytes32 participationId = _mainDAORegistrationParticipationIds[proposalId][i];
+
+            ProposalTypes.MainDAORegistration storage registration = _mainDAORegistrations[proposalId][participationId];
+
+            if (!registration.registered || registration.finalized) {
+                revert RegistrationFinalizationNotActive(proposalId);
+            }
+
+            uint256 eligibleValue = votingPowerAdapter.finalizeParticipationSnapshot(
+                registration.participationSnapshotId, proposal.mainDaoSnapshotId
+            );
+
+            registration.eligibleValue = eligibleValue;
+            registration.finalized = true;
+            registration.eligible = eligibleValue >= proposal.minimumSupporterValue;
+
+            proposal.finalizedParticipantCount += 1;
+
+            if (registration.eligible) {
+                proposal.eligibleParticipantCount += 1;
+            }
+        }
+
+        proposal.finalizationCursor = uint32(endIndex);
+
+        emit MainDAORegistrationFinalizationProgress(
+            proposalId,
+            proposal.finalizedParticipantCount,
+            proposal.registeredParticipantCount,
+            proposal.eligibleParticipantCount
+        );
+
+        if (endIndex == totalParticipants) {
+            proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
+
+            emit MainDAORegistrationFinalized(
+                proposalId,
+                proposal.mainDaoSnapshotId,
+                proposal.registeredParticipantCount,
+                proposal.eligibleParticipantCount
+            );
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -428,6 +558,14 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     {
         _getProposalStorage(proposalId);
         return _mainDAORegistrations[proposalId][participationId];
+    }
+
+    /// @notice Returns all registered participation IDs in registration order.
+    /// @dev Includes participants who will later fail the economic eligibility threshold.
+    function getMainDAORegistrationParticipationIds(uint256 proposalId) external view returns (bytes32[] memory) {
+        _getProposalStorage(proposalId);
+
+        return _mainDAORegistrationParticipationIds[proposalId];
     }
 
     // ---------------------------------------------------------------------

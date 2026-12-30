@@ -24,4 +24,10 @@ interface ILPPortfolio is IParticipationSource {
     function setPoolWhitelisted(address pool, bool isWhitelisted) external;
 
     function lockConfigurationUntil(uint64 lockedUntil) external;
+
+    function lockParticipationForSnapshot(bytes32 participationId, bytes32 snapshotLockId) external;
+
+    function releaseParticipationSnapshotLock(bytes32 participationId, bytes32 snapshotLockId) external;
+
+    function activeSnapshotLockCount(uint256 tokenId) external view returns (uint256);
 }

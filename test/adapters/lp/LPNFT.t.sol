@@ -324,4 +324,93 @@ contract LPNFTTest is Test {
 
         assertEq(portfolio.configurationLockedUntil(), firstDeadline);
     }
+
+    function testSnapshotLockBlocksPortfolioMutationsUntilReleased() public {
+        uint256 tokenId = portfolio.depositLP(address(poolA), 100 ether);
+
+        portfolio.setAdapter(address(this));
+
+        bytes32 snapshotLockId = keccak256("proposal-1-participant");
+
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), snapshotLockId);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.withdrawLP(tokenId, address(poolA), 1 ether);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.transferFrom(address(this), alice, tokenId);
+
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), snapshotLockId);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+
+        portfolio.withdrawLP(tokenId, address(poolA), 1 ether);
+    }
+
+    function testMultipleSnapshotLocksAreIndependent() public {
+        uint256 tokenId = portfolio.depositLP(address(poolA), 100 ether);
+
+        portfolio.setAdapter(address(this));
+
+        bytes32 firstLock = keccak256("proposal-1");
+        bytes32 secondLock = keccak256("proposal-2");
+
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), firstLock);
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), secondLock);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 2);
+
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), firstLock);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.withdrawLP(tokenId, address(poolA), 1 ether);
+
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), secondLock);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+
+        portfolio.withdrawLP(tokenId, address(poolA), 1 ether);
+    }
+
+    function testSnapshotLockCannotBeDuplicatedOrReleasedTwice() public {
+        uint256 tokenId = portfolio.depositLP(address(poolA), 100 ether);
+
+        portfolio.setAdapter(address(this));
+
+        bytes32 snapshotLockId = keccak256("proposal-1-participant");
+
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), snapshotLockId);
+
+        vm.expectPartialRevert(LPNFT.SnapshotLockAlreadyActive.selector);
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), snapshotLockId);
+
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), snapshotLockId);
+
+        vm.expectPartialRevert(LPNFT.SnapshotLockNotActive.selector);
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), snapshotLockId);
+    }
+
+    function testOnlyAdapterCanCreateOrReleaseSnapshotLocks() public {
+        uint256 tokenId = portfolio.depositLP(address(poolA), 100 ether);
+
+        portfolio.setAdapter(address(this));
+
+        bytes32 snapshotLockId = keccak256("proposal-1-participant");
+
+        vm.expectPartialRevert(LPNFT.UnauthorizedAdapter.selector);
+        vm.prank(alice);
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), snapshotLockId);
+
+        portfolio.lockParticipationForSnapshot(bytes32(tokenId), snapshotLockId);
+
+        vm.expectPartialRevert(LPNFT.UnauthorizedAdapter.selector);
+        vm.prank(alice);
+        portfolio.releaseParticipationSnapshotLock(bytes32(tokenId), snapshotLockId);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+    }
 }

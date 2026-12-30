@@ -341,4 +341,84 @@ contract LPValuatorTest is Test {
 
         assertEq(valuator.configurationLockedUntil(), firstDeadline);
     }
+
+    function testConfigurationSnapshotPinsWhitelistAfterDelisting() public {
+        bytes32 configurationSnapshotId = valuator.createConfigurationSnapshot();
+
+        portfolio.setPoolWhitelisted(address(pool), false);
+
+        assertFalse(portfolio.isPoolWhitelisted(address(pool)));
+
+        bytes32 valuationSnapshotId = valuator.createSnapshot(configurationSnapshotId);
+
+        assertTrue(valuator.poolIncludedInSnapshot(valuationSnapshotId, address(pool)));
+
+        assertEq(valuator.getLPValue(valuationSnapshotId, address(pool), 10 ether), 400 ether);
+    }
+
+    function testConfigurationSnapshotPinsOracleFeedAddress() public {
+        bytes32 configurationSnapshotId = valuator.createConfigurationSnapshot();
+
+        // Change the current WETH feed after the configuration snapshot.
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 400_000_000_000);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        // Valuation must still use the original feed address.
+        bytes32 valuationSnapshotId = valuator.createSnapshot(configurationSnapshotId);
+
+        assertEq(valuator.getLPValue(valuationSnapshotId, address(pool), 10 ether), 400 ether);
+    }
+
+    function testConfigurationSnapshotUsesLatestRoundFromPinnedFeed() public {
+        bytes32 configurationSnapshotId = valuator.createConfigurationSnapshot();
+
+        // The original feed receives a new price during registration.
+        ethUsdFeed.setAnswer(300_000_000_000);
+
+        // The configured feed address is changed, but the old address remains pinned.
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 4_000_000_000);
+
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        bytes32 valuationSnapshotId = valuator.createSnapshot(configurationSnapshotId);
+
+        // 10 WETH * $3,000 + 20,000 USDC = $50,000.
+        // 10 LP / 1,000 LP = 1%.
+        assertEq(valuator.getLPValue(valuationSnapshotId, address(pool), 10 ether), 500 ether);
+    }
+
+    function testUnknownConfigurationSnapshotIsRejected() public {
+        bytes32 unknownConfigurationSnapshotId = bytes32(uint256(123));
+
+        vm.expectPartialRevert(LPValuator.ConfigurationSnapshotNotFound.selector);
+
+        valuator.createSnapshot(unknownConfigurationSnapshotId);
+    }
+
+    function testConfigurationSnapshotCanBeConsumedAfterSnapshotCreatorRotation() public {
+        bytes32 configurationSnapshotId = valuator.createConfigurationSnapshot();
+
+        MockLPFactory replacement = new MockLPFactory();
+
+        // The current creator is rotated after the configuration was captured.
+        valuator.setSnapshotCreator(address(replacement));
+
+        // The original creator remains authorized for this specific snapshot.
+        bytes32 valuationSnapshotId = valuator.createSnapshot(configurationSnapshotId);
+
+        assertTrue(valuator.snapshotExists(valuationSnapshotId));
+    }
+
+    function testConfigurationSnapshotCannotBeConsumedTwice() public {
+        bytes32 configurationSnapshotId = valuator.createConfigurationSnapshot();
+
+        bytes32 firstSnapshotId = valuator.createSnapshot(configurationSnapshotId);
+
+        assertTrue(valuator.snapshotExists(firstSnapshotId));
+
+        vm.expectPartialRevert(LPValuator.ConfigurationSnapshotAlreadyConsumed.selector);
+
+        valuator.createSnapshot(configurationSnapshotId);
+    }
 }

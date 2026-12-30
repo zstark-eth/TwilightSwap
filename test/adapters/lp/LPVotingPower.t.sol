@@ -6,7 +6,7 @@ import {Test} from "forge-std/Test.sol";
 import {LPNFT} from "../../../src/adapters/lp/LPNFT.sol";
 import {LPValuator} from "../../../src/adapters/lp/LPValuator.sol";
 import {LPVotingPower} from "../../../src/adapters/lp/LPVotingPower.sol";
-
+import {LPPortfolioTypes} from "../../../src/adapters/lp/LPPortfolioTypes.sol";
 import {MockLPFactory, MockLPToken} from "../../mocks/MockLPFactory.sol";
 import {MockAsset} from "../../mocks/MockAsset.sol";
 import {MockV3Aggregator} from "../../mocks/MockV3Aggregator.sol";
@@ -23,6 +23,7 @@ contract LPVotingPowerTest is Test {
     MockAsset internal usdc;
 
     MockLPToken internal pool;
+    uint256 internal participationSnapshotTestNonce;
 
     MockV3Aggregator internal ethUsdFeed;
     MockV3Aggregator internal usdcUsdFeed;
@@ -91,6 +92,17 @@ contract LPVotingPowerTest is Test {
         _lock(tokenId, 7 days);
 
         snapshotId = _createSnapshot();
+    }
+
+    function _createParticipationSnapshot(uint256 tokenId, address participant, uint64 minimumAge)
+        internal
+        returns (bytes32 snapshotId, uint64 capturedAt)
+    {
+        bytes32 lockId = keccak256(
+            abi.encode("LP_VOTING_POWER_TEST", ++participationSnapshotTestNonce, tokenId, participant)
+        );
+
+        return votingPower.createParticipationSnapshot(bytes32(tokenId), participant, lockId, minimumAge);
     }
 
     // ---------------------------------------------------------------------
@@ -331,5 +343,319 @@ contract LPVotingPowerTest is Test {
 
         assertEq(portfolio.configurationLockedUntil(), extendedDeadline);
         assertEq(valuator.configurationLockedUntil(), extendedDeadline);
+    }
+
+    // ---------------------------------------------------------------------
+    // Immutable participation snapshots
+    // ---------------------------------------------------------------------
+
+    function testParticipationSnapshotCapturesPortfolioStateAndLocksIt() public {
+        uint256 tokenId = _deposit();
+
+        (bytes32 snapshotId, uint64 capturedAt) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        LPVotingPower.ParticipationSnapshot memory snapshot = votingPower.getParticipationSnapshot(snapshotId);
+
+        assertTrue(snapshot.exists);
+        assertFalse(snapshot.finalized);
+
+        assertEq(snapshot.participationId, bytes32(tokenId));
+        assertEq(snapshot.participant, address(this));
+        assertEq(snapshot.capturedAt, capturedAt);
+        assertEq(snapshot.portfolioTransferAt, portfolio.lastTransferAt(tokenId));
+        assertEq(snapshot.minimumParticipationAge, MIN_AGE);
+        assertEq(snapshot.positionCount, 1);
+
+        LPPortfolioTypes.Position memory savedPosition = votingPower.getParticipationSnapshotPosition(snapshotId, 0);
+
+        assertEq(savedPosition.pool, address(pool));
+        assertEq(savedPosition.lpAmount, 10 ether);
+        assertEq(savedPosition.weightedDepositTimestamp, portfolio.positionAt(tokenId, 0).weightedDepositTimestamp);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.depositLP(address(pool), 1 ether);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.transferFrom(address(this), alice, tokenId);
+    }
+
+    function testParticipationSnapshotUsesMaturityAtCaptureTime() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE - 1);
+
+        (bytes32 participationSnapshotId, uint64 capturedAt) =
+            _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        // The position matures after registration, but must remain ineligible.
+        vm.warp(block.timestamp + 2 days);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        uint256 value = votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(value, 0);
+
+        LPVotingPower.ParticipationSnapshot memory snapshot =
+            votingPower.getParticipationSnapshot(participationSnapshotId);
+
+        assertEq(snapshot.capturedAt, capturedAt);
+        assertTrue(snapshot.finalized);
+        assertEq(snapshot.eligibleValue, 0);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+    }
+
+    function testParticipationSnapshotReturnsValueAtExactMaturityBoundary() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        uint256 value = votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(value, 400 ether);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+
+        LPVotingPower.ParticipationSnapshot memory snapshot =
+            votingPower.getParticipationSnapshot(participationSnapshotId);
+
+        assertTrue(snapshot.finalized);
+        assertEq(snapshot.eligibleValue, 400 ether);
+    }
+
+    function testSnapshotLockSurvivesRegistrationDeadline() public {
+        uint256 tokenId = _deposit();
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        // Passing time does not release the persistent snapshot lock.
+        vm.warp(block.timestamp + 30 days);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+
+        // Only the adapter's finalization path can release it.
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+    }
+
+    function testMultipleParticipationSnapshotsAreReleasedIndependently() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        (bytes32 firstSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        (bytes32 secondSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        assertTrue(firstSnapshotId != secondSnapshotId);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 2);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        uint256 firstValue = votingPower.finalizeParticipationSnapshot(firstSnapshotId, valuationSnapshotId);
+
+        assertEq(firstValue, 400 ether);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(LPNFT.PortfolioSnapshotLocked.selector);
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+
+        uint256 secondValue = votingPower.finalizeParticipationSnapshot(secondSnapshotId, valuationSnapshotId);
+
+        assertEq(secondValue, 400 ether);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+    }
+
+    function testParticipationSnapshotUsesSavedTransferTimestamp() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + 30 days);
+
+        portfolio.transferFrom(address(this), alice, tokenId);
+
+        // Total position age is 50 days, but age since NFT transfer is only 20 days.
+        vm.warp(block.timestamp + 20 days);
+
+        _refreshFeeds();
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, alice, MIN_AGE);
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        uint256 value = votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(value, 0);
+    }
+
+    function testParticipationSnapshotDataSurvivesPortfolioUnlockAndMutation() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        uint256 value = votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(value, 400 ether);
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 0);
+
+        // The Portfolio can change after finalization.
+        portfolio.withdrawLP(tokenId, address(pool), 5 ether);
+
+        LPPortfolioTypes.Position memory savedPosition =
+            votingPower.getParticipationSnapshotPosition(participationSnapshotId, 0);
+
+        assertEq(savedPosition.lpAmount, 10 ether);
+
+        LPVotingPower.ParticipationSnapshot memory snapshot =
+            votingPower.getParticipationSnapshot(participationSnapshotId);
+
+        assertTrue(snapshot.finalized);
+        assertEq(snapshot.eligibleValue, 400 ether);
+    }
+
+    function testOnlyGovernanceCanCreateParticipationSnapshot() public {
+        uint256 tokenId = _deposit();
+
+        bytes32 lockId = keccak256("unauthorized-participation-snapshot");
+
+        vm.expectPartialRevert(LPVotingPower.UnauthorizedGovernance.selector);
+
+        vm.prank(alice);
+
+        votingPower.createParticipationSnapshot(bytes32(tokenId), address(this), lockId, MIN_AGE);
+    }
+
+    function testOnlyGovernanceCanFinalizeParticipationSnapshot() public {
+        uint256 tokenId = _deposit();
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        vm.expectPartialRevert(LPVotingPower.UnauthorizedGovernance.selector);
+
+        vm.prank(alice);
+
+        votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+    }
+
+    function testParticipationSnapshotLockIdCannotBeReused() public {
+        uint256 tokenId = _deposit();
+
+        bytes32 lockId = keccak256("reused-participation-lock");
+
+        votingPower.createParticipationSnapshot(bytes32(tokenId), address(this), lockId, MIN_AGE);
+
+        vm.expectPartialRevert(LPVotingPower.ParticipationSnapshotLockAlreadyUsed.selector);
+
+        votingPower.createParticipationSnapshot(bytes32(tokenId), address(this), lockId, MIN_AGE);
+    }
+
+    function testRejectsParticipationSnapshotForWrongOwner() public {
+        uint256 tokenId = _deposit();
+
+        bytes32 lockId = keccak256("wrong-participant");
+
+        vm.expectPartialRevert(LPVotingPower.NotPortfolioOwner.selector);
+
+        votingPower.createParticipationSnapshot(bytes32(tokenId), alice, lockId, MIN_AGE);
+    }
+
+    function testCannotFinalizeParticipationSnapshotTwice() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 valuationSnapshotId = _createSnapshot();
+
+        votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        vm.expectPartialRevert(LPVotingPower.ParticipationSnapshotAlreadyFinalized.selector);
+
+        votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+    }
+
+    function testRejectsValuationSnapshotOlderThanParticipationSnapshot() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 oldValuationSnapshotId = _createSnapshot();
+
+        vm.warp(block.timestamp + 1);
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        vm.expectPartialRevert(LPVotingPower.ValuationSnapshotBeforeParticipationSnapshot.selector);
+
+        votingPower.finalizeParticipationSnapshot(participationSnapshotId, oldValuationSnapshotId);
+    }
+
+    function testParticipationSnapshotUsesFrozenConfiguration() public {
+        uint256 tokenId = _deposit();
+
+        vm.warp(block.timestamp + MIN_AGE);
+
+        _refreshFeeds();
+
+        bytes32 configurationSnapshotId = votingPower.createConfigurationSnapshot();
+
+        (bytes32 participationSnapshotId,) = _createParticipationSnapshot(tokenId, address(this), MIN_AGE);
+
+        // Delisting must not change this participation's frozen configuration.
+        portfolio.setPoolWhitelisted(address(pool), false);
+
+        (bytes32 valuationSnapshotId,) = votingPower.createValuationSnapshot(configurationSnapshotId);
+
+        assertTrue(valuator.poolIncludedInSnapshot(valuationSnapshotId, address(pool)));
+
+        uint256 value = votingPower.finalizeParticipationSnapshot(participationSnapshotId, valuationSnapshotId);
+
+        assertEq(value, 400 ether);
+    }
+
+    function testOnlyGovernanceCanCreateConfigurationSnapshot() public {
+        vm.expectPartialRevert(LPVotingPower.UnauthorizedGovernance.selector);
+
+        vm.prank(alice);
+
+        votingPower.createConfigurationSnapshot();
     }
 }

@@ -9,6 +9,8 @@ library ProposalTypes {
         PreDAOFailed,
         MainDAORegistration,
         MainDAORegistrationClosed,
+        MainDAORegistrationFinalizing,
+        MainDAORegistrationFinalized,
         MainDAVoting,
         UnderReview,
         Executed,
@@ -17,9 +19,12 @@ library ProposalTypes {
 
     struct MainDAORegistration {
         address participant;
+        bytes32 participationSnapshotId;
         uint256 eligibleValue;
         uint64 registeredAt;
         bool registered;
+        bool finalized;
+        bool eligible;
     }
 
     struct Proposal {
@@ -30,6 +35,7 @@ library ProposalTypes {
         bytes32 proposerSnapshotId;
         uint64 proposerSnapshotTimestamp;
 
+        bytes32 mainDaoConfigurationSnapshotId;
         bytes32 mainDaoSnapshotId;
         uint64 mainDaoSnapshotTimestamp;
 
@@ -47,7 +53,12 @@ library ProposalTypes {
         uint256 minimumSupporterValue;
 
         uint32 supporterCount;
+
+        // Main DAO registration and finalization progress.
         uint32 registeredParticipantCount;
+        uint32 finalizedParticipantCount;
+        uint32 eligibleParticipantCount;
+        uint32 finalizationCursor;
 
         Status status;
     }

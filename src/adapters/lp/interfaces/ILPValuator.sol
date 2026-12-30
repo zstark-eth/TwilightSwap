@@ -2,7 +2,16 @@
 pragma solidity ^0.8.39;
 
 interface ILPValuator {
+    /// @notice Captures the current pool whitelist and asset configuration.
+    function createConfigurationSnapshot() external returns (bytes32 configurationSnapshotId);
+
+    /// @notice Creates a valuation snapshot using the current configuration.
     function createSnapshot() external returns (bytes32 snapshotId);
+
+    /// @notice Creates a valuation snapshot using a previously captured configuration.
+    function createSnapshot(bytes32 configurationSnapshotId) external returns (bytes32 snapshotId);
+
+    function configurationSnapshotExists(bytes32 configurationSnapshotId) external view returns (bool);
 
     function snapshotExists(bytes32 snapshotId) external view returns (bool);
 
@@ -16,4 +25,3 @@ interface ILPValuator {
 
     function lockConfigurationUntil(uint64 lockedUntil) external;
 }
-

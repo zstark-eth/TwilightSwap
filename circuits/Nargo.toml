@@ -1,0 +1,5 @@
+[package]
+name = "twilight_private_voting"
+type = "bin"
+authors = ["TwilightSwap"]
+compiler_version = ">=1.1.0"

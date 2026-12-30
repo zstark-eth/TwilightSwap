@@ -59,6 +59,22 @@ contract LPValuator is Ownable, ILPValuator {
         uint64 createdAt;
         uint256 blockNumber;
         uint32 poolCount;
+        bytes32 configurationSnapshotId;
+        bool exists;
+    }
+
+    struct PoolConfigurationSnapshot {
+        address token0;
+        address token1;
+        bool exists;
+    }
+
+    struct ConfigurationSnapshotMetadata {
+        uint64 createdAt;
+        uint256 blockNumber;
+        uint32 poolCount;
+        address creator;
+        bool consumed;
         bool exists;
     }
 
@@ -66,6 +82,18 @@ contract LPValuator is Ownable, ILPValuator {
     address public snapshotCreator;
 
     uint256 private _snapshotNonce;
+
+    uint256 private _configurationSnapshotNonce;
+
+    mapping(bytes32 configurationSnapshotId => ConfigurationSnapshotMetadata metadata) private _configurationSnapshots;
+
+    mapping(bytes32 configurationSnapshotId => address[] pools) private _configurationPools;
+
+    mapping(bytes32 configurationSnapshotId => mapping(address pool => PoolConfigurationSnapshot configuration)) private
+        _configurationPoolSnapshots;
+
+    mapping(bytes32 configurationSnapshotId => mapping(address token => AssetConfig configuration)) private
+        _configurationAssetSnapshots;
 
     mapping(address token => AssetConfig config) public assetConfigs;
 
@@ -97,6 +125,8 @@ contract LPValuator is Ownable, ILPValuator {
     error InvalidFeedRound(address token, uint80 roundId, uint80 answeredInRound);
     error InvalidSnapshotCreator(address creator);
     error UnauthorizedSnapshotCreator();
+    error ConfigurationSnapshotNotFound(bytes32 configurationSnapshotId);
+    error ConfigurationSnapshotAlreadyConsumed(bytes32 configurationSnapshotId);
 
     event AssetConfigUpdated(
         address indexed token, address indexed priceFeed, uint32 maxStaleness, uint8 tokenDecimals, uint8 feedDecimals
@@ -133,6 +163,10 @@ contract LPValuator is Ownable, ILPValuator {
     error InvalidConfigurationLockTimestamp();
 
     event ConfigurationLockExtended(uint64 lockedUntil);
+
+    event ConfigurationSnapshotCreated(
+        bytes32 indexed configurationSnapshotId, uint64 createdAt, uint256 blockNumber, uint32 poolCount
+    );
 
     function lockConfigurationUntil(uint64 lockedUntil) external override onlySnapshotCreator {
         if (lockedUntil <= block.timestamp) {
@@ -224,88 +258,6 @@ contract LPValuator is Ownable, ILPValuator {
         emit AssetConfigUpdated(token, priceFeed, maxStaleness, tokenDecimals, feedDecimals);
     }
 
-    // ---------------------------------------------------------------------
-    // Snapshot creation
-    // ---------------------------------------------------------------------
-
-    /// @notice Creates an immutable snapshot for every whitelisted pool.
-    /// @dev Call after Main DAO registration has closed and participants
-    ///      have locked their portfolios.
-    function createSnapshot() external override onlySnapshotCreator returns (bytes32 snapshotId) {
-        uint256 poolCount = portfolio.whitelistedPoolCount();
-
-        if (poolCount == 0 || poolCount > MAX_SNAPSHOT_POOLS) {
-            revert InvalidSnapshotPoolCount(poolCount);
-        }
-
-        uint256 nonce = ++_snapshotNonce;
-
-        snapshotId = keccak256(abi.encode(block.chainid, address(this), nonce, block.number, block.timestamp));
-
-        if (_snapshots[snapshotId].exists) {
-            revert SnapshotAlreadyExists(snapshotId);
-        }
-
-        uint64 createdAt = _toUint64(block.timestamp);
-
-        _snapshots[snapshotId] = SnapshotMetadata({
-            createdAt: createdAt, blockNumber: block.number, poolCount: uint32(poolCount), exists: true
-        });
-
-        for (uint256 i; i < poolCount; ++i) {
-            address pool = portfolio.whitelistedPoolAt(i);
-
-            if (!portfolio.isPoolWhitelisted(pool)) {
-                revert PoolNotWhitelisted(pool);
-            }
-
-            _snapshotPool(snapshotId, pool);
-        }
-
-        emit SnapshotCreated(snapshotId, createdAt, block.number, uint32(poolCount));
-    }
-
-    function _snapshotPool(bytes32 snapshotId, address pool) internal {
-        if (pool == address(0) || pool.code.length == 0) {
-            revert InvalidPool(pool);
-        }
-
-        address token0 = ILPPoolReserves(pool).token0();
-        address token1 = ILPPoolReserves(pool).token1();
-
-        if (token0 == address(0) || token1 == address(0) || token0 == token1) {
-            revert InvalidPool(pool);
-        }
-
-        AssetConfig memory config0 = assetConfigs[token0];
-        AssetConfig memory config1 = assetConfigs[token1];
-
-        if (!config0.enabled) revert AssetNotConfigured(token0);
-        if (!config1.enabled) revert AssetNotConfigured(token1);
-
-        _snapshotAsset(snapshotId, token0, config0);
-        _snapshotAsset(snapshotId, token1, config1);
-
-        (uint112 reserve0, uint112 reserve1,) = ILPPoolReserves(pool).getReserves();
-
-        uint256 totalSupply = IERC20(pool).totalSupply();
-
-        // Empty pools are still included in the snapshot.
-        // Their LP positions receive zero value.
-        _poolSnapshots[snapshotId][pool] = PoolSnapshot({
-            token0: token0,
-            token1: token1,
-            reserve0: reserve0,
-            reserve1: reserve1,
-            totalSupply: totalSupply,
-            token0Decimals: config0.tokenDecimals,
-            token1Decimals: config1.tokenDecimals,
-            exists: true
-        });
-
-        emit PoolSnapshotted(snapshotId, pool, token0, token1, reserve0, reserve1, totalSupply);
-    }
-
     function _snapshotAsset(bytes32 snapshotId, address token, AssetConfig memory config) internal {
         if (_priceSnapshots[snapshotId][token].exists) {
             return;
@@ -350,6 +302,252 @@ contract LPValuator is Ownable, ILPValuator {
         emit PriceSnapshotted(snapshotId, token, normalizedPrice, roundId, updatedAt64);
     }
 
+    // ---------------------------------------------------------------------
+    // Snapshot creation
+    // ---------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------
+    // Configuration snapshots
+    // ---------------------------------------------------------------------
+
+    /// @notice Captures the current whitelist and asset configuration.
+    /// @dev Feed addresses are frozen, but feed prices are read later.
+    function createConfigurationSnapshot()
+        external
+        override
+        onlySnapshotCreator
+        returns (bytes32 configurationSnapshotId)
+    {
+        return _createConfigurationSnapshot();
+    }
+
+    function _createConfigurationSnapshot() internal returns (bytes32 configurationSnapshotId) {
+        uint256 poolCount = portfolio.whitelistedPoolCount();
+
+        if (poolCount == 0 || poolCount > MAX_SNAPSHOT_POOLS) {
+            revert InvalidSnapshotPoolCount(poolCount);
+        }
+
+        uint256 nonce = ++_configurationSnapshotNonce;
+
+        configurationSnapshotId = keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                keccak256("TWILIGHT_LP_CONFIGURATION"),
+                nonce,
+                block.number,
+                block.timestamp
+            )
+        );
+
+        if (_configurationSnapshots[configurationSnapshotId].exists) {
+            revert SnapshotAlreadyExists(configurationSnapshotId);
+        }
+
+        uint64 createdAt = _toUint64(block.timestamp);
+
+        _configurationSnapshots[configurationSnapshotId] = ConfigurationSnapshotMetadata({
+            createdAt: createdAt,
+            blockNumber: block.number,
+            poolCount: uint32(poolCount),
+            creator: msg.sender,
+            consumed: false,
+            exists: true
+        });
+
+        for (uint256 i; i < poolCount; ++i) {
+            address pool = portfolio.whitelistedPoolAt(i);
+
+            if (!portfolio.isPoolWhitelisted(pool)) {
+                revert PoolNotWhitelisted(pool);
+            }
+
+            if (pool == address(0) || pool.code.length == 0) {
+                revert InvalidPool(pool);
+            }
+
+            address token0 = ILPPoolReserves(pool).token0();
+            address token1 = ILPPoolReserves(pool).token1();
+
+            if (token0 == address(0) || token1 == address(0) || token0 == token1) {
+                revert InvalidPool(pool);
+            }
+
+            AssetConfig memory config0 = assetConfigs[token0];
+            AssetConfig memory config1 = assetConfigs[token1];
+
+            if (!config0.enabled) {
+                revert AssetNotConfigured(token0);
+            }
+
+            if (!config1.enabled) {
+                revert AssetNotConfigured(token1);
+            }
+
+            _configurationPools[configurationSnapshotId].push(pool);
+
+            _configurationPoolSnapshots[configurationSnapshotId][pool] =
+                PoolConfigurationSnapshot({token0: token0, token1: token1, exists: true});
+
+            _configurationAssetSnapshots[configurationSnapshotId][token0] = config0;
+            _configurationAssetSnapshots[configurationSnapshotId][token1] = config1;
+        }
+
+        emit ConfigurationSnapshotCreated(configurationSnapshotId, createdAt, block.number, uint32(poolCount));
+    }
+
+    function configurationSnapshotExists(bytes32 configurationSnapshotId) external view override returns (bool) {
+        return _configurationSnapshots[configurationSnapshotId].exists;
+    }
+
+    function getConfigurationSnapshotMetadata(bytes32 configurationSnapshotId)
+        external
+        view
+        returns (ConfigurationSnapshotMetadata memory)
+    {
+        if (!_configurationSnapshots[configurationSnapshotId].exists) {
+            revert ConfigurationSnapshotNotFound(configurationSnapshotId);
+        }
+
+        return _configurationSnapshots[configurationSnapshotId];
+    }
+
+    function getConfigurationPoolSnapshot(bytes32 configurationSnapshotId, address pool)
+        external
+        view
+        returns (PoolConfigurationSnapshot memory)
+    {
+        if (!_configurationSnapshots[configurationSnapshotId].exists) {
+            revert ConfigurationSnapshotNotFound(configurationSnapshotId);
+        }
+
+        PoolConfigurationSnapshot memory configuration = _configurationPoolSnapshots[configurationSnapshotId][pool];
+
+        if (!configuration.exists) {
+            revert PoolNotInSnapshot(pool);
+        }
+
+        return configuration;
+    }
+
+    // ---------------------------------------------------------------------
+    // Valuation snapshot creation
+    // ---------------------------------------------------------------------
+
+    /// @notice Creates a valuation snapshot using a frozen configuration.
+    /// @dev Prices, reserves and totalSupply are captured at this call.
+    /// @notice Creates a valuation snapshot using the current configuration.
+    /// @dev Retained for PreDAO and existing integrations.
+    function _createSnapshot(bytes32 configurationSnapshotId) internal returns (bytes32 snapshotId) {
+        ConfigurationSnapshotMetadata storage configuration = _configurationSnapshots[configurationSnapshotId];
+
+        if (!configuration.exists) {
+            revert ConfigurationSnapshotNotFound(configurationSnapshotId);
+        }
+
+        if (configuration.creator != msg.sender) {
+            revert UnauthorizedSnapshotCreator();
+        }
+
+        if (configuration.consumed) {
+            revert ConfigurationSnapshotAlreadyConsumed(configurationSnapshotId);
+        }
+
+        configuration.consumed = true;
+
+        uint256 poolCount = configuration.poolCount;
+
+        uint256 nonce = ++_snapshotNonce;
+
+        snapshotId = keccak256(abi.encode(block.chainid, address(this), nonce, block.number, block.timestamp));
+
+        if (_snapshots[snapshotId].exists) {
+            revert SnapshotAlreadyExists(snapshotId);
+        }
+
+        uint64 createdAt = _toUint64(block.timestamp);
+
+        _snapshots[snapshotId] = SnapshotMetadata({
+            createdAt: createdAt,
+            blockNumber: block.number,
+            poolCount: uint32(poolCount),
+            configurationSnapshotId: configurationSnapshotId,
+            exists: true
+        });
+
+        for (uint256 i; i < poolCount; ++i) {
+            address pool = _configurationPools[configurationSnapshotId][i];
+
+            _snapshotPool(snapshotId, configurationSnapshotId, pool);
+        }
+
+        emit SnapshotCreated(snapshotId, createdAt, block.number, uint32(poolCount));
+    }
+
+    function createSnapshot() external override onlySnapshotCreator returns (bytes32 snapshotId) {
+        bytes32 configurationSnapshotId = _createConfigurationSnapshot();
+
+        return _createSnapshot(configurationSnapshotId);
+    }
+
+    function createSnapshot(bytes32 configurationSnapshotId) external override returns (bytes32 snapshotId) {
+        return _createSnapshot(configurationSnapshotId);
+    }
+
+    function _snapshotPool(bytes32 snapshotId, bytes32 configurationSnapshotId, address pool) internal {
+        if (pool == address(0) || pool.code.length == 0) {
+            revert InvalidPool(pool);
+        }
+
+        PoolConfigurationSnapshot storage poolConfiguration = _configurationPoolSnapshots[configurationSnapshotId][pool];
+
+        if (!poolConfiguration.exists) {
+            revert PoolNotInSnapshot(pool);
+        }
+
+        address token0 = poolConfiguration.token0;
+        address token1 = poolConfiguration.token1;
+
+        // Ensure that the pool identity has not changed since configuration capture.
+        if (ILPPoolReserves(pool).token0() != token0 || ILPPoolReserves(pool).token1() != token1) {
+            revert InvalidPool(pool);
+        }
+
+        AssetConfig memory config0 = _configurationAssetSnapshots[configurationSnapshotId][token0];
+
+        AssetConfig memory config1 = _configurationAssetSnapshots[configurationSnapshotId][token1];
+
+        if (!config0.enabled) {
+            revert AssetNotConfigured(token0);
+        }
+
+        if (!config1.enabled) {
+            revert AssetNotConfigured(token1);
+        }
+
+        _snapshotAsset(snapshotId, token0, config0);
+        _snapshotAsset(snapshotId, token1, config1);
+
+        (uint112 reserve0, uint112 reserve1,) = ILPPoolReserves(pool).getReserves();
+
+        uint256 totalSupply = IERC20(pool).totalSupply();
+
+        _poolSnapshots[snapshotId][pool] = PoolSnapshot({
+            token0: token0,
+            token1: token1,
+            reserve0: reserve0,
+            reserve1: reserve1,
+            totalSupply: totalSupply,
+            token0Decimals: config0.tokenDecimals,
+            token1Decimals: config1.tokenDecimals,
+            exists: true
+        });
+
+        emit PoolSnapshotted(snapshotId, pool, token0, token1, reserve0, reserve1, totalSupply);
+    }
+
+    /// @notice Checks whether a pool belongs to a valuation snapshot.
     function poolIncludedInSnapshot(bytes32 snapshotId, address pool) external view override returns (bool) {
         if (!_snapshots[snapshotId].exists) {
             revert SnapshotNotFound(snapshotId);

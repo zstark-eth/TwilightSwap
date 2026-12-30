@@ -50,6 +50,10 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
 
     mapping(uint256 tokenId => uint64 lockedUntil) private _lockedUntil;
 
+    mapping(uint256 tokenId => mapping(bytes32 snapshotLockId => bool active)) private _snapshotLocks;
+
+    mapping(uint256 tokenId => uint256 lockCount) public override activeSnapshotLockCount;
+
     error ZeroAddress();
     error InvalidFactory();
     error InvalidPool(address pool);
@@ -74,6 +78,10 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     error InvalidLockTimestamp();
     error TimestampOverflow();
     error ConfigurationLocked(uint64 lockedUntil);
+    error InvalidSnapshotLockId();
+    error SnapshotLockAlreadyActive(uint256 tokenId, bytes32 snapshotLockId);
+    error SnapshotLockNotActive(uint256 tokenId, bytes32 snapshotLockId);
+    error PortfolioSnapshotLocked(uint256 tokenId, uint256 activeLockCount);
 
     event AdapterConfigured(address indexed adapter);
 
@@ -96,6 +104,14 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     event PortfolioAssetsTransferred(uint256 indexed tokenId, address indexed previousOwner, address indexed recipient);
 
     event EmptyPortfolioBurned(uint256 indexed tokenId, address indexed owner);
+
+    event ParticipationSnapshotLockCreated(
+        uint256 indexed tokenId, bytes32 indexed snapshotLockId, uint256 activeLockCount
+    );
+
+    event ParticipationSnapshotLockReleased(
+        uint256 indexed tokenId, bytes32 indexed snapshotLockId, uint256 activeLockCount
+    );
 
     modifier onlyAdapter() {
         if (msg.sender != adapter || adapter == address(0)) {
@@ -222,6 +238,56 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
 
     function participationLockedUntil(bytes32 participationId) external view override returns (uint64) {
         return _lockedUntil[uint256(participationId)];
+    }
+
+    /// @notice Permanently locks a portfolio for a specific participation snapshot.
+    /// @dev The lock must be explicitly released by the configured adapter.
+    function lockParticipationForSnapshot(bytes32 participationId, bytes32 snapshotLockId)
+        external
+        override
+        onlyAdapter
+    {
+        uint256 tokenId = uint256(participationId);
+
+        if (tokenId == 0) revert InvalidTokenId();
+
+        ownerOf(tokenId);
+
+        if (snapshotLockId == bytes32(0)) revert InvalidSnapshotLockId();
+
+        if (_snapshotLocks[tokenId][snapshotLockId]) {
+            revert SnapshotLockAlreadyActive(tokenId, snapshotLockId);
+        }
+
+        _snapshotLocks[tokenId][snapshotLockId] = true;
+
+        uint256 lockCount = ++activeSnapshotLockCount[tokenId];
+
+        emit ParticipationSnapshotLockCreated(tokenId, snapshotLockId, lockCount);
+    }
+
+    /// @notice Releases one specific participation snapshot lock.
+    /// @dev Other active snapshot locks remain unaffected.
+    function releaseParticipationSnapshotLock(bytes32 participationId, bytes32 snapshotLockId)
+        external
+        override
+        onlyAdapter
+    {
+        uint256 tokenId = uint256(participationId);
+
+        if (tokenId == 0) revert InvalidTokenId();
+
+        ownerOf(tokenId);
+
+        if (!_snapshotLocks[tokenId][snapshotLockId]) {
+            revert SnapshotLockNotActive(tokenId, snapshotLockId);
+        }
+
+        delete _snapshotLocks[tokenId][snapshotLockId];
+
+        uint256 lockCount = --activeSnapshotLockCount[tokenId];
+
+        emit ParticipationSnapshotLockReleased(tokenId, snapshotLockId, lockCount);
     }
 
     // ---------------------------------------------------------------------
@@ -415,6 +481,12 @@ contract LPNFT is ERC721, Ownable, ReentrancyGuard, ILPPortfolio {
     }
 
     function _requireUnlocked(uint256 tokenId) internal view {
+        uint256 activeLockCount = activeSnapshotLockCount[tokenId];
+
+        if (activeLockCount != 0) {
+            revert PortfolioSnapshotLocked(tokenId, activeLockCount);
+        }
+
         uint64 lockedUntil = _lockedUntil[tokenId];
 
         if (block.timestamp < lockedUntil) {
