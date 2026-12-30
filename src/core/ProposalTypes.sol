@@ -8,10 +8,18 @@ library ProposalTypes {
         PreDAOPassed,
         PreDAOFailed,
         MainDAORegistration,
+        MainDAORegistrationClosed,
         MainDAVoting,
         UnderReview,
         Executed,
         Cancelled
+    }
+
+    struct MainDAORegistration {
+        address participant;
+        uint256 eligibleValue;
+        uint64 registeredAt;
+        bool registered;
     }
 
     struct Proposal {
@@ -22,9 +30,15 @@ library ProposalTypes {
         bytes32 proposerSnapshotId;
         uint64 proposerSnapshotTimestamp;
 
+        bytes32 mainDaoSnapshotId;
+        uint64 mainDaoSnapshotTimestamp;
+
         uint64 createdAt;
         uint64 preDaoEndsAt;
         uint64 mainDaoStartsAt;
+
+        uint64 mainDaoRegistrationStartedAt;
+        uint64 mainDaoRegistrationEndsAt;
 
         // Governance parameters frozen at proposal creation.
         uint256 minimumProposerValue;
@@ -33,6 +47,7 @@ library ProposalTypes {
         uint256 minimumSupporterValue;
 
         uint32 supporterCount;
+        uint32 registeredParticipantCount;
 
         Status status;
     }

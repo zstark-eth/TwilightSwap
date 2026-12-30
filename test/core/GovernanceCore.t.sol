@@ -573,4 +573,275 @@ contract GovernanceCoreTest is Test {
 
         assertEq(uint256(finalizedProposal.status), uint256(ProposalTypes.Status.PreDAOPassed));
     }
+
+    // ---------------------------------------------------------------------
+    // Main DAO registration
+    // ---------------------------------------------------------------------
+
+    function _startMainDAORegistration() internal returns (uint256 proposalId) {
+        proposalId = _createProposal();
+
+        _supportAll(proposalId, 15);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.preDaoEndsAt);
+
+        governance.finalizePreDAO(proposalId);
+
+        proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoStartsAt);
+
+        // Refresh feeds before creating the Main DAO snapshot.
+        ethUsdFeed.setAnswer(200_000_000_000);
+        usdcUsdFeed.setAnswer(100_000_000);
+
+        governance.startMainDAORegistration(proposalId);
+    }
+
+    function testCannotStartMainDAORegistrationBeforeDelay() public {
+        uint256 proposalId = _createProposal();
+
+        _supportAll(proposalId, 15);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.preDaoEndsAt);
+
+        governance.finalizePreDAO(proposalId);
+
+        vm.expectPartialRevert(GovernanceCore.MainDAOStartNotReached.selector);
+
+        governance.startMainDAORegistration(proposalId);
+    }
+
+    function testStartsMainDAORegistrationWithSharedSnapshot() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(proposal.status), uint256(ProposalTypes.Status.MainDAORegistration));
+
+        assertTrue(proposal.mainDaoSnapshotId != bytes32(0));
+
+        assertTrue(valuator.snapshotExists(proposal.mainDaoSnapshotId));
+
+        assertEq(proposal.mainDaoSnapshotTimestamp, valuator.snapshotTimestamp(proposal.mainDaoSnapshotId));
+
+        assertEq(proposal.mainDaoRegistrationStartedAt, uint64(block.timestamp));
+
+        assertEq(
+            proposal.mainDaoRegistrationEndsAt, uint64(block.timestamp + governance.MAIN_DAO_REGISTRATION_DURATION())
+        );
+
+        assertEq(proposal.registeredParticipantCount, 0);
+    }
+
+    function testMultipleParticipantsRegisterAgainstSameSnapshot() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        vm.prank(supporters[1]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 firstTokenId = portfolio.portfolioOf(supporters[0]);
+        uint256 secondTokenId = portfolio.portfolioOf(supporters[1]);
+
+        ProposalTypes.MainDAORegistration memory firstRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(firstTokenId));
+
+        ProposalTypes.MainDAORegistration memory secondRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(secondTokenId));
+
+        assertTrue(firstRegistration.registered);
+        assertTrue(secondRegistration.registered);
+
+        assertEq(firstRegistration.participant, supporters[0]);
+        assertEq(secondRegistration.participant, supporters[1]);
+
+        assertEq(firstRegistration.eligibleValue, 500 ether);
+        assertEq(secondRegistration.eligibleValue, 500 ether);
+
+        assertEq(governance.getProposal(proposalId).mainDaoSnapshotId, proposal.mainDaoSnapshotId);
+
+        assertEq(governance.getProposal(proposalId).registeredParticipantCount, 2);
+    }
+
+    function testRegistrationLocksPortfolioUntilRegistrationEnds() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        uint256 tokenId = portfolio.portfolioOf(supporters[0]);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        assertEq(portfolio.participationLockedUntil(bytes32(tokenId)), proposal.mainDaoRegistrationEndsAt);
+
+        vm.expectPartialRevert(LPNFT.PortfolioLocked.selector);
+
+        vm.prank(supporters[0]);
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt);
+
+        vm.prank(supporters[0]);
+        portfolio.withdrawLP(tokenId, address(pool), 1 ether);
+    }
+
+    function testRejectsParticipantBelowMinimumRegistrationValue() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.expectPartialRevert(GovernanceCore.InsufficientRegistrationValue.selector);
+
+        vm.prank(weakSupporter);
+        governance.registerForMainDAO(proposalId);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        assertEq(proposal.registeredParticipantCount, 0);
+    }
+
+    function testRejectsDuplicateMainDAORegistration() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 tokenId = portfolio.portfolioOf(supporters[0]);
+
+        vm.expectPartialRevert(GovernanceCore.AlreadyRegisteredForMainDAO.selector);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        assertTrue(governance.hasRegisteredForMainDAO(proposalId, bytes32(tokenId)));
+    }
+
+    function testCannotRegisterAfterRegistrationDeadline() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt);
+
+        vm.expectPartialRevert(GovernanceCore.RegistrationNotActive.selector);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+    }
+
+    function testCannotCloseRegistrationBeforeDeadline() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.expectPartialRevert(GovernanceCore.RegistrationStillActive.selector);
+
+        governance.closeMainDAORegistration(proposalId);
+
+        assertEq(uint256(governance.getProposal(proposalId).status), uint256(ProposalTypes.Status.MainDAORegistration));
+    }
+
+    function testClosesRegistrationAfterDeadline() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt);
+
+        governance.closeMainDAORegistration(proposalId);
+
+        ProposalTypes.Proposal memory closedProposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(closedProposal.status), uint256(ProposalTypes.Status.MainDAORegistrationClosed));
+
+        assertEq(closedProposal.registeredParticipantCount, 1);
+    }
+
+    function testCannotStartMainDAORegistrationForFailedPreDAO() public {
+        uint256 proposalId = _createProposal();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.preDaoEndsAt);
+
+        governance.finalizePreDAO(proposalId);
+
+        assertEq(uint256(governance.getProposal(proposalId).status), uint256(ProposalTypes.Status.PreDAOFailed));
+
+        vm.expectPartialRevert(GovernanceCore.ProposalNotActive.selector);
+
+        governance.startMainDAORegistration(proposalId);
+    }
+
+    function testCannotStartMainDAORegistrationTwice() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.expectPartialRevert(GovernanceCore.ProposalNotActive.selector);
+
+        governance.startMainDAORegistration(proposalId);
+    }
+
+    function testRejectsAddressWithoutPortfolioDuringRegistration() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        address stranger = makeAddr("registrationStranger");
+
+        vm.expectPartialRevert(GovernanceCore.NoParticipation.selector);
+
+        vm.prank(stranger);
+        governance.registerForMainDAO(proposalId);
+    }
+
+    function testRegistrationUsesImmutableSnapshotAfterFeedUpdate() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        MockV3Aggregator replacementFeed = new MockV3Aggregator(8, 300_000_000_000);
+
+        // Current feed configuration may change after the snapshot.
+        valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 tokenId = portfolio.portfolioOf(supporters[0]);
+
+        ProposalTypes.MainDAORegistration memory registration =
+            governance.getMainDAORegistration(proposalId, bytes32(tokenId));
+
+        assertTrue(registration.registered);
+        assertEq(registration.eligibleValue, 500 ether);
+
+        assertEq(valuator.snapshotTimestamp(proposal.mainDaoSnapshotId), proposal.mainDaoSnapshotTimestamp);
+    }
+
+    function testRegistrationUsesSnapshotWhitelistAfterWhitelistChange() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        // The pool is removed from the current whitelist after the snapshot.
+        portfolio.setPoolWhitelisted(address(pool), false);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 tokenId = portfolio.portfolioOf(supporters[0]);
+
+        ProposalTypes.MainDAORegistration memory registration =
+            governance.getMainDAORegistration(proposalId, bytes32(tokenId));
+
+        assertTrue(registration.registered);
+        assertEq(registration.eligibleValue, 500 ether);
+    }
 }
