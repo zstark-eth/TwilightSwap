@@ -14,7 +14,9 @@ library ProposalTypes {
         MainDAVoting,
         UnderReview,
         Executed,
-        Cancelled
+        Cancelled,
+        MainDAORegistrationAborting,
+        MainDAORegistrationAborted
     }
 
     struct MainDAORegistration {
@@ -25,6 +27,7 @@ library ProposalTypes {
         bool registered;
         bool finalized;
         bool eligible;
+        bool aborted;
     }
 
     struct Proposal {

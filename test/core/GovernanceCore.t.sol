@@ -1067,4 +1067,180 @@ contract GovernanceCoreTest is Test {
         assertEq(participationIds[0], bytes32(portfolio.portfolioOf(supporters[0])));
         assertEq(participationIds[1], bytes32(portfolio.portfolioOf(supporters[1])));
     }
+
+    function testOracleFailureCanAbortRegistrationAndReleaseLocksInBatches() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        vm.prank(supporters[1]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 firstTokenId = portfolio.portfolioOf(supporters[0]);
+        uint256 secondTokenId = portfolio.portfolioOf(supporters[1]);
+
+        ProposalTypes.MainDAORegistration memory firstRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(firstTokenId));
+
+        ProposalTypes.MainDAORegistration memory secondRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(secondTokenId));
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        // Advance beyond the oracle's configured 1-day staleness limit.
+        vm.warp(proposal.mainDaoRegistrationEndsAt + 1);
+
+        assertEq(portfolio.activeSnapshotLockCount(firstTokenId), 1);
+        assertEq(portfolio.activeSnapshotLockCount(secondTokenId), 1);
+
+        // Normal closure must fail while the feeds are stale.
+        vm.expectRevert();
+        governance.closeMainDAORegistration(proposalId);
+
+        // The fallback detects the same failure and enters the aborting phase.
+        governance.beginMainDAORegistrationAbort(proposalId);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(proposal.status), uint256(ProposalTypes.Status.MainDAORegistrationAborting));
+
+        // Starting the abort does not release all locks immediately.
+        assertEq(portfolio.activeSnapshotLockCount(firstTokenId), 1);
+        assertEq(portfolio.activeSnapshotLockCount(secondTokenId), 1);
+
+        // Process the first participant.
+        governance.abortMainDAORegistrationBatch(proposalId, 1);
+
+        assertEq(governance.mainDAORegistrationAbortCursor(proposalId), 1);
+
+        assertEq(portfolio.activeSnapshotLockCount(firstTokenId), 0);
+        assertEq(portfolio.activeSnapshotLockCount(secondTokenId), 1);
+
+        firstRegistration = governance.getMainDAORegistration(proposalId, bytes32(firstTokenId));
+
+        assertTrue(firstRegistration.aborted);
+        assertFalse(firstRegistration.finalized);
+
+        LPVotingPower.ParticipationSnapshot memory firstSnapshot =
+            votingPower.getParticipationSnapshot(firstRegistration.participationSnapshotId);
+
+        assertTrue(firstSnapshot.aborted);
+        assertFalse(firstSnapshot.finalized);
+
+        // Process the second participant.
+        governance.abortMainDAORegistrationBatch(proposalId, 1);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(proposal.status), uint256(ProposalTypes.Status.MainDAORegistrationAborted));
+
+        assertEq(governance.mainDAORegistrationAbortCursor(proposalId), 2);
+
+        assertEq(portfolio.activeSnapshotLockCount(firstTokenId), 0);
+        assertEq(portfolio.activeSnapshotLockCount(secondTokenId), 0);
+
+        secondRegistration = governance.getMainDAORegistration(proposalId, bytes32(secondTokenId));
+
+        assertTrue(secondRegistration.aborted);
+        assertFalse(secondRegistration.finalized);
+
+        assertEq(proposal.finalizedParticipantCount, 0);
+        assertEq(proposal.eligibleParticipantCount, 0);
+
+        // A completed abort cannot be processed again.
+        vm.expectPartialRevert(GovernanceCore.RegistrationAbortNotActive.selector);
+
+        governance.abortMainDAORegistrationBatch(proposalId, 1);
+
+        // The participant can withdraw again after their lock is released.
+        vm.prank(supporters[0]);
+        portfolio.withdrawLP(firstTokenId, address(pool), 1 ether);
+    }
+
+    function testBeginAbortClosesNormallyWhenValuationSnapshotIsAvailable() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        uint256 tokenId = portfolio.portfolioOf(supporters[0]);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt + 1);
+
+        // Feed is refreshed before the fallback attempt.
+        ethUsdFeed.setAnswer(200_000_000_000);
+        usdcUsdFeed.setAnswer(100_000_000);
+
+        governance.beginMainDAORegistrationAbort(proposalId);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(proposal.status), uint256(ProposalTypes.Status.MainDAORegistrationClosed));
+
+        assertTrue(proposal.mainDaoSnapshotId != bytes32(0));
+        assertTrue(valuator.snapshotExists(proposal.mainDaoSnapshotId));
+
+        // Normal closure leaves the participant locked until finalization.
+        assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
+
+        vm.expectPartialRevert(GovernanceCore.RegistrationAbortNotActive.selector);
+
+        governance.abortMainDAORegistrationBatch(proposalId, 1);
+    }
+
+    function testCannotBeginAbortBeforeRegistrationDeadline() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.expectPartialRevert(GovernanceCore.RegistrationStillActive.selector);
+
+        governance.beginMainDAORegistrationAbort(proposalId);
+    }
+
+    function testRejectsInvalidAbortBatchSize() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt + 1);
+
+        governance.beginMainDAORegistrationAbort(proposalId);
+
+        uint32 maxBatchSize = governance.MAX_FINALIZATION_BATCH_SIZE();
+
+        vm.expectPartialRevert(GovernanceCore.InvalidFinalizationBatchSize.selector);
+
+        governance.abortMainDAORegistrationBatch(proposalId, 0);
+
+        vm.expectPartialRevert(GovernanceCore.InvalidFinalizationBatchSize.selector);
+
+        governance.abortMainDAORegistrationBatch(proposalId, maxBatchSize + 1);
+    }
+
+    function testEmptyFailedRegistrationIsAbortedImmediately() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoRegistrationEndsAt + 1);
+
+        governance.beginMainDAORegistrationAbort(proposalId);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(uint256(proposal.status), uint256(ProposalTypes.Status.MainDAORegistrationAborted));
+
+        assertEq(proposal.registeredParticipantCount, 0);
+        assertEq(proposal.finalizedParticipantCount, 0);
+        assertEq(proposal.eligibleParticipantCount, 0);
+
+        assertEq(governance.mainDAORegistrationAbortCursor(proposalId), 0);
+    }
 }

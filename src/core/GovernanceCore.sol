@@ -42,6 +42,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     mapping(uint256 proposalId => bytes32[] participationIds) private _mainDAORegistrationParticipationIds;
 
     mapping(address proposer => uint64 timestamp) public lastProposalCreatedAt;
+    mapping(uint256 proposalId => uint32 cursor) public mainDAORegistrationAbortCursor;
 
     error InvalidAdapter();
     error InvalidParticipationSource();
@@ -68,6 +69,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     error TooManyMainDAOParticipants(uint256 maximum);
     error InvalidFinalizationBatchSize(uint256 requested, uint256 maximum);
     error RegistrationFinalizationNotActive(uint256 proposalId);
+    error RegistrationAbortNotActive(uint256 proposalId);
 
     event ProposalCreated(
         uint256 indexed proposalId,
@@ -125,6 +127,16 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         uint32 registeredParticipantCount,
         uint32 eligibleParticipantCount
     );
+
+    event MainDAORegistrationAbortStarted(
+        uint256 indexed proposalId, uint32 registeredParticipantCount, bytes32 failureHash
+    );
+
+    event MainDAORegistrationAbortProgress(
+        uint256 indexed proposalId, uint32 abortedParticipantCount, uint32 registeredParticipantCount
+    );
+
+    event MainDAORegistrationAborted(uint256 indexed proposalId, uint32 abortedParticipantCount);
 
     constructor(address votingPowerAdapter_, uint256 initialMinimumSupporterValue_) Ownable(msg.sender) {
         if (votingPowerAdapter_ == address(0) || votingPowerAdapter_.code.length == 0) {
@@ -415,6 +427,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         registration.registered = true;
         registration.finalized = false;
         registration.eligible = false;
+        registration.aborted = false;
 
         _mainDAORegistrationParticipationIds[proposalId].push(participationId);
 
@@ -431,7 +444,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     }
 
     /// @notice Closes registration and creates one common valuation snapshot.
-    /// @dev The frozen configuration is used even if the current whitelist or feeds changed.
+    /// @dev Uses the frozen configuration captured when registration started.
     function closeMainDAORegistration(uint256 proposalId) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
@@ -446,19 +459,88 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         (bytes32 valuationSnapshotId, uint64 valuationTimestamp) =
             votingPowerAdapter.createValuationSnapshot(proposal.mainDaoConfigurationSnapshotId);
 
-        proposal.mainDaoSnapshotId = valuationSnapshotId;
-        proposal.mainDaoSnapshotTimestamp = valuationTimestamp;
-        proposal.status = ProposalTypes.Status.MainDAORegistrationClosed;
+        _completeMainDAORegistrationClose(proposalId, proposal, valuationSnapshotId, valuationTimestamp);
+    }
 
-        emit MainDAOValuationSnapshotCreated(proposalId, valuationSnapshotId, valuationTimestamp);
+    /// @notice Attempts normal registration closure and starts abort only if valuation fails.
+    /// @dev If the oracle is healthy, this function closes registration normally.
+    ///      If valuation reverts, the proposal enters the aborting phase.
+    function beginMainDAORegistrationAbort(uint256 proposalId) external nonReentrant {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
-        emit MainDAORegistrationClosed(proposalId, proposal.registeredParticipantCount);
+        if (proposal.status != ProposalTypes.Status.MainDAORegistration) {
+            revert ProposalNotActive(proposalId);
+        }
 
-        // An empty registration has nothing to finalize.
-        if (proposal.registeredParticipantCount == 0) {
-            proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
+        if (block.timestamp < proposal.mainDaoRegistrationEndsAt) {
+            revert RegistrationStillActive(proposal.mainDaoRegistrationEndsAt);
+        }
 
-            emit MainDAORegistrationFinalized(proposalId, valuationSnapshotId, 0, 0);
+        try votingPowerAdapter.createValuationSnapshot(proposal.mainDaoConfigurationSnapshotId) returns (
+            bytes32 valuationSnapshotId, uint64 valuationTimestamp
+        ) {
+            // Snapshot succeeded: registration closes normally.
+            // The caller cannot cancel a healthy registration through this route.
+            _completeMainDAORegistrationClose(proposalId, proposal, valuationSnapshotId, valuationTimestamp);
+        } catch (bytes memory reason) {
+            // Snapshot failed: no valuation snapshot was created.
+            // Move to a separate phase where all participant locks can be released.
+            proposal.status = ProposalTypes.Status.MainDAORegistrationAborting;
+
+            emit MainDAORegistrationAbortStarted(proposalId, proposal.registeredParticipantCount, keccak256(reason));
+
+            // No participants means there are no locks to release.
+            if (proposal.registeredParticipantCount == 0) {
+                proposal.status = ProposalTypes.Status.MainDAORegistrationAborted;
+
+                emit MainDAORegistrationAborted(proposalId, 0);
+            }
+        }
+    }
+
+    /// @notice Releases participant snapshot locks in bounded batches after valuation failure.
+    /// @dev Anyone may process the next batch. Each lock is released exactly once.
+    function abortMainDAORegistrationBatch(uint256 proposalId, uint32 maxParticipants) external nonReentrant {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
+
+        if (proposal.status != ProposalTypes.Status.MainDAORegistrationAborting) {
+            revert RegistrationAbortNotActive(proposalId);
+        }
+
+        if (maxParticipants == 0 || maxParticipants > MAX_FINALIZATION_BATCH_SIZE) {
+            revert InvalidFinalizationBatchSize(maxParticipants, MAX_FINALIZATION_BATCH_SIZE);
+        }
+
+        uint256 totalParticipants = proposal.registeredParticipantCount;
+        uint256 startIndex = mainDAORegistrationAbortCursor[proposalId];
+        uint256 endIndex = startIndex + maxParticipants;
+
+        if (endIndex > totalParticipants) {
+            endIndex = totalParticipants;
+        }
+
+        for (uint256 i = startIndex; i < endIndex; ++i) {
+            bytes32 participationId = _mainDAORegistrationParticipationIds[proposalId][i];
+
+            ProposalTypes.MainDAORegistration storage registration = _mainDAORegistrations[proposalId][participationId];
+
+            if (!registration.registered || registration.finalized || registration.aborted) {
+                revert RegistrationAbortNotActive(proposalId);
+            }
+
+            votingPowerAdapter.abortParticipationSnapshot(registration.participationSnapshotId);
+
+            registration.aborted = true;
+        }
+
+        mainDAORegistrationAbortCursor[proposalId] = uint32(endIndex);
+
+        emit MainDAORegistrationAbortProgress(proposalId, uint32(endIndex), uint32(totalParticipants));
+
+        if (endIndex == totalParticipants) {
+            proposal.status = ProposalTypes.Status.MainDAORegistrationAborted;
+
+            emit MainDAORegistrationAborted(proposalId, uint32(endIndex));
         }
     }
 
@@ -531,6 +613,28 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
                 proposal.registeredParticipantCount,
                 proposal.eligibleParticipantCount
             );
+        }
+    }
+
+    function _completeMainDAORegistrationClose(
+        uint256 proposalId,
+        ProposalTypes.Proposal storage proposal,
+        bytes32 valuationSnapshotId,
+        uint64 valuationTimestamp
+    ) internal {
+        proposal.mainDaoSnapshotId = valuationSnapshotId;
+        proposal.mainDaoSnapshotTimestamp = valuationTimestamp;
+        proposal.status = ProposalTypes.Status.MainDAORegistrationClosed;
+
+        emit MainDAOValuationSnapshotCreated(proposalId, valuationSnapshotId, valuationTimestamp);
+
+        emit MainDAORegistrationClosed(proposalId, proposal.registeredParticipantCount);
+
+        // An empty registration has nothing to finalize.
+        if (proposal.registeredParticipantCount == 0) {
+            proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
+
+            emit MainDAORegistrationFinalized(proposalId, valuationSnapshotId, 0, 0);
         }
     }
 

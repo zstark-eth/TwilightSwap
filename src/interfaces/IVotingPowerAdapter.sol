@@ -41,4 +41,7 @@ interface IVotingPowerAdapter {
     function finalizeParticipationSnapshot(bytes32 participationSnapshotId, bytes32 valuationSnapshotId)
         external
         returns (uint256 eligibleValue);
+
+    function abortParticipationSnapshot(bytes32 participationSnapshotId) external;
 }
+

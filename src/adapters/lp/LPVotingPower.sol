@@ -28,6 +28,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         bool exists;
         bool finalized;
         uint256 eligibleValue;
+        bool aborted;
     }
 
     mapping(bytes32 participationSnapshotId => ParticipationSnapshot snapshot) private _participationSnapshots;
@@ -51,7 +52,7 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     error SnapshotTimestampMismatch(uint64 suppliedTimestamp, uint64 actualTimestamp);
     error ParticipationNotLocked(uint256 tokenId, uint64 lockedUntil);
     error InvalidMinimumParticipationAge();
-
+    error ParticipationSnapshotAlreadyAborted(bytes32 participationSnapshotId);
     error InvalidSnapshotLockId();
     error ParticipationSnapshotLockAlreadyUsed(bytes32 snapshotLockId);
     error ParticipationSnapshotNotFound(bytes32 participationSnapshotId);
@@ -76,6 +77,8 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
     event ParticipationSnapshotFinalized(
         bytes32 indexed participationSnapshotId, bytes32 indexed valuationSnapshotId, uint256 eligibleValue
     );
+
+    event ParticipationSnapshotAborted(bytes32 indexed participationSnapshotId, bytes32 indexed snapshotLockId);
 
     modifier onlyGovernance() {
         if (governanceCore == address(0) || msg.sender != governanceCore) {
@@ -336,7 +339,8 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
             positionCount: uint32(positionCount),
             exists: true,
             finalized: false,
-            eligibleValue: 0
+            eligibleValue: 0,
+            aborted: false
         });
 
         _participationSnapshotByLockId[snapshotLockId] = participationSnapshotId;
@@ -365,6 +369,10 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
 
         if (!snapshot.exists) {
             revert ParticipationSnapshotNotFound(participationSnapshotId);
+        }
+
+        if (snapshot.aborted) {
+            revert ParticipationSnapshotAlreadyAborted(participationSnapshotId);
         }
 
         if (snapshot.finalized) {
@@ -427,6 +435,32 @@ contract LPVotingPower is Ownable, IVotingPowerAdapter {
         snapshot.finalized = true;
 
         emit ParticipationSnapshotFinalized(participationSnapshotId, valuationSnapshotId, eligibleValue);
+    }
+
+    /// @notice Aborts a captured participation snapshot and releases its portfolio lock.
+    /// @dev No valuation is performed. The saved snapshot data remains available.
+    function abortParticipationSnapshot(bytes32 participationSnapshotId) external override onlyGovernance {
+        ParticipationSnapshot storage snapshot = _participationSnapshots[participationSnapshotId];
+
+        if (!snapshot.exists) {
+            revert ParticipationSnapshotNotFound(participationSnapshotId);
+        }
+
+        if (snapshot.finalized) {
+            revert ParticipationSnapshotAlreadyFinalized(participationSnapshotId);
+        }
+
+        if (snapshot.aborted) {
+            revert ParticipationSnapshotAlreadyAborted(participationSnapshotId);
+        }
+
+        // Release only this participation's lock.
+        // Other proposals' locks on the same portfolio remain active.
+        portfolio.releaseParticipationSnapshotLock(snapshot.participationId, snapshot.snapshotLockId);
+
+        snapshot.aborted = true;
+
+        emit ParticipationSnapshotAborted(participationSnapshotId, snapshot.snapshotLockId);
     }
 
     // ---------------------------------------------------------------------
