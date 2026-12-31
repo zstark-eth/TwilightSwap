@@ -1,3 +1,5 @@
+mod merkle;
+
 fn main(secret: Field, public_square: pub Field) {
     assert(secret * secret == public_square);
 }
