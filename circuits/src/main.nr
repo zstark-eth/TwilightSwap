@@ -210,44 +210,6 @@ fn run_valid_fixture(vote_choice: Field, mixed_path: bool) {
         encryption_randomness_attack,
     );
 
-    println("merkle_root");
-    println(root);
-    println("context");
-    println(context);
-    println("nullifier");
-    println(nullifier);
-
-    println("encryption_key_x");
-    println(encryption_key.x);
-    println("encryption_key_y");
-    println(encryption_key.y);
-
-    println("for_ciphertext");
-    println([for_r.x, for_r.y, for_s.x, for_s.y]);
-    println("against_ciphertext");
-    println([against_r.x, against_r.y, against_s.x, against_s.y]);
-    println("attack_ciphertext");
-    println([attack_r.x, attack_r.y, attack_s.x, attack_s.y]);
-
-    println("member_secret");
-    println(member_secret);
-    println("nullifier_secret");
-    println(nullifier_secret);
-    println("voting_weight");
-    println(voting_weight);
-    println("merkle_siblings");
-    println(siblings);
-    println("path_indices");
-    println(directions);
-    println("vote_choice");
-    println(vote_choice);
-    println("randomness_for");
-    println(encryption_randomness_for);
-    println("randomness_against");
-    println(encryption_randomness_against);
-    println("randomness_attack");
-    println(encryption_randomness_attack);
-
     main(
         root,
         context,

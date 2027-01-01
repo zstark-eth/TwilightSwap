@@ -1,9 +1,28 @@
 merkle_root = "0x1f99a14518786f8ca8671cfbfd045517d62b25b4cbf137e02616ad3e54626bf5"
 context = "0x21"
 nullifier = "0x239bdf9906a6e3bcbad2b6cb3fc1490dd2c645be5072e20a7705c2e8dff250c7"
-member_secret = "0x07"
-nullifier_secret = "0x0b"
-voting_weight = "0x16"
+
+encryption_key_x = "0x2c39bbbde2d0ffcb5c4317dcbfa1771cf554a2f33c647446632fa707a5bf5f3f"
+encryption_key_y = "0x2b9c81935298af5ebe22f1a7279bb76781e6cadba3fb6c5c41ed942392dc687c"
+
+for_r_x = "0x2f410c5089a00d9a4664f262272dbc091b121acf58abdf919c1bc8b974fb720e"
+for_r_y = "0x1b9fb1b545dceb5274cab73653d59fad8e3e114addd88395b5dd3d86d896322e"
+for_s_x = "0x0e480165d98570f9666af84533364c17b794909d68ae926cef8562f31c20ebdd"
+for_s_y = "0x276a088b9336df610ef84d6fd2696b1e3c15863dde86f6432958db4d8521a3f6"
+
+against_r_x = "0x18f191ed78a8acef740fdbc84d75a846cf40c796953c5c9322b39085fe9d6b1c"
+against_r_y = "0x0cfe03b7e0e170412f1a73078f7bfe8121e32eb9b037da5d648bacb3da8f6577"
+against_s_x = "0x23a950c36b26e3e787926f64a579c2c847bc4186906bb70d515a6a8a00457657"
+against_s_y = "0x22aec5eefdc56de1ff205c84e211b8febb892f99db3a276a53d43f5c157ca8a7"
+
+attack_r_x = "0x0f02312826c9e1272f2cff8cc5968a15900f7dcc1642e1f58933dfffb21403f7"
+attack_r_y = "0x0695518c04d4af171ae7fe25638af59ca67fd79c4003ff8fb797c569c336241c"
+attack_s_x = "0x14b6b1ace50285393b5562bf93c69662460424404de7f611ab122c62b1d46f06"
+attack_s_y = "0x104ebb0702396518cee34cdb83c9d565a211be5d25c2f05b30da43a85da695c6"
+
+member_secret = "7"
+nullifier_secret = "11"
+voting_weight = "22"
 
 merkle_siblings = [
     "0x296c77ba7924677940230963a53a3e01121ade6e32f77ea8d8384fcaab01e301",
@@ -18,7 +37,9 @@ merkle_siblings = [
     "0x27a9fab82a5d1da7d326b4f5554c9e3d1bd1f279a9f7ff0f402d9be3b4900488"
 ]
 
-path_indices = [
-    false, false, false, false, false,
-    false, false, false, false, false
-]
+path_indices = [false, false, false, false, false, false, false, false, false, false]
+
+vote_choice = "0"
+randomness_for = "456"
+randomness_against = "789"
+randomness_attack = "101112"
