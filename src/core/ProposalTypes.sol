@@ -22,6 +22,7 @@ library ProposalTypes {
     struct MainDAORegistration {
         address participant;
         bytes32 participationSnapshotId;
+        uint256 memberCommitment;
         uint256 eligibleValue;
         uint64 registeredAt;
         bool registered;

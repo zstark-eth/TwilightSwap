@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.39;
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+import {LibPoseidon2Yul} from "../../lib/poseidon2-evm/src/bn254/yul/LibPoseidon2Yul.sol";
+
+import {IncrementalMerkleTree} from "../zk/IncrementalMerkleTree.sol";
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
@@ -9,6 +14,7 @@ import {IParticipationSource} from "../interfaces/IParticipationSource.sol";
 import {ProposalTypes} from "./ProposalTypes.sol";
 
 contract GovernanceCore is Ownable, ReentrancyGuard {
+    using IncrementalMerkleTree for IncrementalMerkleTree.Tree;
     // Initial governance parameters.
     uint256 public minProposerValue = 5_000 ether;
     uint64 public minParticipationAge = 30 days;
@@ -23,6 +29,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     uint64 public constant MAIN_DAO_DELAY = 3 days;
     uint64 public constant MAIN_DAO_REGISTRATION_DURATION = 1 days;
     uint64 public constant PROPOSAL_COOLDOWN = 30 days;
+    uint256 public constant BN254_FIELD_MODULUS = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001;
+    uint256 private constant VOTING_WEIGHT_SCALE = 1e18;
+
+    bytes32 private constant MEMBER_CONTEXT_DOMAIN = keccak256("TWILIGHT_MAIN_DAO_MEMBER_CONTEXT_V1");
 
     IVotingPowerAdapter public immutable votingPowerAdapter;
 
@@ -43,6 +53,12 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
     mapping(address proposer => uint64 timestamp) public lastProposalCreatedAt;
     mapping(uint256 proposalId => uint32 cursor) public mainDAORegistrationAbortCursor;
+    mapping(uint256 proposalId => mapping(uint256 commitment => bool used)) private _usedMainDAOMemberCommitments;
+    mapping(uint256 proposalId => IncrementalMerkleTree.Tree tree) private _mainDAOMerkleTrees;
+    mapping(uint256 proposalId => uint256[11] zeroes) private _mainDAOMerkleZeroes;
+    mapping(uint256 proposalId => uint256 root) public mainDAOMerkleRoot;
+    mapping(uint256 proposalId => uint32 leafCount) public mainDAOMerkleLeafCount;
+    mapping(uint256 proposalId => bool finalized) public mainDAOMerkleRootFinalized;
 
     error InvalidAdapter();
     error InvalidParticipationSource();
@@ -70,6 +86,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     error InvalidFinalizationBatchSize(uint256 requested, uint256 maximum);
     error RegistrationFinalizationNotActive(uint256 proposalId);
     error RegistrationAbortNotActive(uint256 proposalId);
+    error InvalidMemberCommitment();
+    error DuplicateMemberCommitment(uint256 commitment);
+    error MemberContextUnavailable(uint256 proposalId);
+    error VotingWeightOverflow(uint256 eligibleValue);
 
     event ProposalCreated(
         uint256 indexed proposalId,
@@ -137,6 +157,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     );
 
     event MainDAORegistrationAborted(uint256 indexed proposalId, uint32 abortedParticipantCount);
+
+    event MainDAOMerkleRootFinalized(uint256 indexed proposalId, uint256 merkleRoot, uint32 leafCount);
 
     constructor(address votingPowerAdapter_, uint256 initialMinimumSupporterValue_) Ownable(msg.sender) {
         if (votingPowerAdapter_ == address(0) || votingPowerAdapter_.code.length == 0) {
@@ -367,6 +389,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         }
 
         bytes32 configurationSnapshotId = votingPowerAdapter.createConfigurationSnapshot();
+        _initializeMainDAOMerkleTree(proposalId);
 
         uint64 registrationStartedAt = _toUint64(block.timestamp);
         uint64 registrationEndsAt = _toUint64(block.timestamp + MAIN_DAO_REGISTRATION_DURATION);
@@ -383,7 +406,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
     /// @notice Registers the caller and captures an immutable LP portfolio snapshot.
     /// @dev Economic eligibility is evaluated only after registration closes.
-    function registerForMainDAO(uint256 proposalId) external nonReentrant {
+    function registerForMainDAO(uint256 proposalId, uint256 memberCommitment) external nonReentrant {
         ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
 
         if (
@@ -395,6 +418,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
         if (proposal.registeredParticipantCount >= MAX_MAIN_DAO_PARTICIPANTS) {
             revert TooManyMainDAOParticipants(MAX_MAIN_DAO_PARTICIPANTS);
+        }
+
+        if (memberCommitment == 0 || memberCommitment >= BN254_FIELD_MODULUS) {
+            revert InvalidMemberCommitment();
         }
 
         bytes32 participationId = votingPowerAdapter.participationIdOf(msg.sender);
@@ -409,6 +436,10 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             revert AlreadyRegisteredForMainDAO(proposalId, participationId);
         }
 
+        if (_usedMainDAOMemberCommitments[proposalId][memberCommitment]) {
+            revert DuplicateMemberCommitment(memberCommitment);
+        }
+
         // Every Proposal gets an independent permanent lock for this portfolio.
         bytes32 snapshotLockId = keccak256(
             abi.encode(
@@ -419,6 +450,9 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         (bytes32 participationSnapshotId, uint64 capturedAt) = votingPowerAdapter.createParticipationSnapshot(
             participationId, msg.sender, snapshotLockId, proposal.minimumParticipationAge
         );
+
+        registration.memberCommitment = memberCommitment;
+        _usedMainDAOMemberCommitments[proposalId][memberCommitment] = true;
 
         registration.participant = msg.sender;
         registration.participationSnapshotId = participationSnapshotId;
@@ -592,6 +626,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
             if (registration.eligible) {
                 proposal.eligibleParticipantCount += 1;
+
+                _appendMainDAOMember(proposalId, registration.memberCommitment, eligibleValue);
             }
         }
 
@@ -605,6 +641,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         );
 
         if (endIndex == totalParticipants) {
+            _finalizeMainDAOMerkleTree(proposalId);
             proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
 
             emit MainDAORegistrationFinalized(
@@ -632,8 +669,8 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
 
         // An empty registration has nothing to finalize.
         if (proposal.registeredParticipantCount == 0) {
+            _finalizeMainDAOMerkleTree(proposalId);
             proposal.status = ProposalTypes.Status.MainDAORegistrationFinalized;
-
             emit MainDAORegistrationFinalized(proposalId, valuationSnapshotId, 0, 0);
         }
     }
@@ -670,6 +707,24 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         _getProposalStorage(proposalId);
 
         return _mainDAORegistrationParticipationIds[proposalId];
+    }
+
+    /// @notice Returns the proposal-specific context used for member commitments.
+    /// @dev The context is available after Main DAO registration starts.
+    function getMainDAOMemberContext(uint256 proposalId) external view returns (uint256) {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
+
+        if (proposal.mainDaoConfigurationSnapshotId == bytes32(0)) {
+            revert MemberContextUnavailable(proposalId);
+        }
+
+        return uint256(
+            keccak256(
+            abi.encode(
+            MEMBER_CONTEXT_DOMAIN, block.chainid, address(this), proposalId, proposal.mainDaoConfigurationSnapshotId
+        )
+        )
+        ) % BN254_FIELD_MODULUS;
     }
 
     // ---------------------------------------------------------------------
@@ -733,5 +788,39 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         }
 
         return uint64(value);
+    }
+
+    function _initializeMainDAOMerkleTree(uint256 proposalId) internal {
+        uint256[11] memory zeroes = IncrementalMerkleTree.computeZeroes();
+
+        for (uint256 i; i <= 10; ++i) {
+            _mainDAOMerkleZeroes[proposalId][i] = zeroes[i];
+        }
+
+        _mainDAOMerkleTrees[proposalId].initialize(zeroes[10]);
+    }
+
+    function _appendMainDAOMember(uint256 proposalId, uint256 memberCommitment, uint256 eligibleValue) internal {
+        if (eligibleValue > type(uint256).max / VOTING_WEIGHT_SCALE) {
+            revert VotingWeightOverflow(eligibleValue);
+        }
+
+        // eligibleValue has 18 USD decimals.
+        // Multiplying by 1e18 gives an 18-decimal fixed-point square root.
+        uint256 votingWeight = Math.sqrt(eligibleValue * VOTING_WEIGHT_SCALE);
+
+        uint256 leaf = LibPoseidon2Yul.hash_3(4, memberCommitment, votingWeight);
+
+        _mainDAOMerkleTrees[proposalId].insert(leaf, _mainDAOMerkleZeroes[proposalId]);
+    }
+
+    function _finalizeMainDAOMerkleTree(uint256 proposalId) internal {
+        (uint256 finalRoot, uint32 leafCount) = _mainDAOMerkleTrees[proposalId].finalize();
+
+        mainDAOMerkleRoot[proposalId] = finalRoot;
+        mainDAOMerkleLeafCount[proposalId] = leafCount;
+        mainDAOMerkleRootFinalized[proposalId] = true;
+
+        emit MainDAOMerkleRootFinalized(proposalId, finalRoot, leafCount);
     }
 }

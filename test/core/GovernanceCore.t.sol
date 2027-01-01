@@ -2,6 +2,7 @@
 pragma solidity ^0.8.39;
 
 import {Test} from "forge-std/Test.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {LPNFT} from "../../src/adapters/lp/LPNFT.sol";
 import {LPValuator} from "../../src/adapters/lp/LPValuator.sol";
@@ -14,6 +15,7 @@ import {MockLPFactory, MockLPToken} from "../mocks/MockLPFactory.sol";
 import {MockAsset} from "../mocks/MockAsset.sol";
 import {MockV3Aggregator} from "../mocks/MockV3Aggregator.sol";
 import {MockGovernanceExecutor} from "../mocks/MockGovernanceExecutor.sol";
+import {LibPoseidon2Yul} from "../../lib/poseidon2-evm/src/bn254/yul/LibPoseidon2Yul.sol";
 
 contract GovernanceCoreTest is Test {
     uint64 internal constant MIN_POSITION_AGE = 30 days;
@@ -159,6 +161,28 @@ contract GovernanceCoreTest is Test {
             vm.prank(supporters[i]);
             governance.supportProposal(proposalId);
         }
+    }
+
+    function _memberCommitmentFor(uint256 proposalId, address participant) internal view returns (uint256) {
+        uint256 modulus = governance.BN254_FIELD_MODULUS();
+
+        uint256 memberSecret = uint256(keccak256(abi.encode("TWILIGHT_TEST_MEMBER", participant))) % (modulus - 1) + 1;
+
+        uint256 nullifierSecret =
+            uint256(keccak256(abi.encode("TWILIGHT_TEST_NULLIFIER", participant))) % (modulus - 1) + 1;
+
+        uint256 secretCommitment = LibPoseidon2Yul.hash_3(1, memberSecret, nullifierSecret);
+
+        uint256 context = governance.getMainDAOMemberContext(proposalId);
+
+        return LibPoseidon2Yul.hash_3(2, secretCommitment, context);
+    }
+
+    function _registerForMainDAO(uint256 proposalId, address participant) internal {
+        uint256 memberCommitment = _memberCommitmentFor(proposalId, participant);
+
+        vm.prank(participant);
+        governance.registerForMainDAO(proposalId, memberCommitment);
     }
 
     // ---------------------------------------------------------------------
@@ -653,13 +677,11 @@ contract GovernanceCoreTest is Test {
     function testMultipleParticipantsRegisterAgainstSameSnapshot() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         vm.warp(block.timestamp + 1 hours);
 
-        vm.prank(supporters[1]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[1]);
 
         uint256 firstTokenId = portfolio.portfolioOf(supporters[0]);
         uint256 secondTokenId = portfolio.portfolioOf(supporters[1]);
@@ -751,8 +773,7 @@ contract GovernanceCoreTest is Test {
 
         uint256 tokenId = portfolio.portfolioOf(supporters[0]);
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         assertEq(portfolio.activeSnapshotLockCount(tokenId), 1);
 
@@ -795,8 +816,7 @@ contract GovernanceCoreTest is Test {
         uint256 proposalId = _startMainDAORegistration();
 
         // Registration captures the portfolio without prematurely evaluating value.
-        vm.prank(weakSupporter);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, weakSupporter);
 
         uint256 tokenId = portfolio.portfolioOf(weakSupporter);
 
@@ -828,15 +848,14 @@ contract GovernanceCoreTest is Test {
     function testRejectsDuplicateMainDAORegistration() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         uint256 tokenId = portfolio.portfolioOf(supporters[0]);
 
         vm.expectPartialRevert(GovernanceCore.AlreadyRegisteredForMainDAO.selector);
 
         vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        governance.registerForMainDAO(proposalId, 1);
 
         assertTrue(governance.hasRegisteredForMainDAO(proposalId, bytes32(tokenId)));
     }
@@ -851,7 +870,7 @@ contract GovernanceCoreTest is Test {
         vm.expectPartialRevert(GovernanceCore.RegistrationNotActive.selector);
 
         vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        governance.registerForMainDAO(proposalId, 1);
     }
 
     function testCannotCloseRegistrationBeforeDeadline() public {
@@ -871,8 +890,7 @@ contract GovernanceCoreTest is Test {
 
         ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         vm.warp(proposal.mainDaoRegistrationEndsAt);
 
@@ -917,7 +935,7 @@ contract GovernanceCoreTest is Test {
         vm.expectPartialRevert(GovernanceCore.NoParticipation.selector);
 
         vm.prank(stranger);
-        governance.registerForMainDAO(proposalId);
+        governance.registerForMainDAO(proposalId, 1);
     }
 
     function testRegistrationUsesImmutableSnapshotAfterFeedUpdate() public {
@@ -931,8 +949,7 @@ contract GovernanceCoreTest is Test {
 
         valuator.setAssetConfig(address(weth), address(replacementFeed), 1 days);
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         _closeMainDAORegistration(proposalId);
 
@@ -960,8 +977,7 @@ contract GovernanceCoreTest is Test {
         // Remove the pool after the configuration snapshot was created.
         portfolio.setPoolWhitelisted(address(pool), false);
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         _closeMainDAORegistration(proposalId);
 
@@ -990,8 +1006,7 @@ contract GovernanceCoreTest is Test {
     function testRejectsInvalidFinalizationBatchSize() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         _closeMainDAORegistration(proposalId);
 
@@ -1025,8 +1040,7 @@ contract GovernanceCoreTest is Test {
     function testValuationSnapshotCapturesPoolStateAtRegistrationClose() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         // Change pool reserves after configuration capture and before valuation.
         pool.setReserves(uint112(20 ether), uint112(20_000 * 1e6));
@@ -1054,11 +1068,9 @@ contract GovernanceCoreTest is Test {
     function testRegisteredParticipationIdsAreEnumerable() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
-        vm.prank(supporters[1]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[1]);
 
         bytes32[] memory participationIds = governance.getMainDAORegistrationParticipationIds(proposalId);
 
@@ -1071,11 +1083,9 @@ contract GovernanceCoreTest is Test {
     function testOracleFailureCanAbortRegistrationAndReleaseLocksInBatches() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
-        vm.prank(supporters[1]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[1]);
 
         uint256 firstTokenId = portfolio.portfolioOf(supporters[0]);
         uint256 secondTokenId = portfolio.portfolioOf(supporters[1]);
@@ -1161,8 +1171,7 @@ contract GovernanceCoreTest is Test {
     function testBeginAbortClosesNormallyWhenValuationSnapshotIsAvailable() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         uint256 tokenId = portfolio.portfolioOf(supporters[0]);
 
@@ -1204,8 +1213,7 @@ contract GovernanceCoreTest is Test {
     function testRejectsInvalidAbortBatchSize() public {
         uint256 proposalId = _startMainDAORegistration();
 
-        vm.prank(supporters[0]);
-        governance.registerForMainDAO(proposalId);
+        _registerForMainDAO(proposalId, supporters[0]);
 
         ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
 
@@ -1242,5 +1250,189 @@ contract GovernanceCoreTest is Test {
         assertEq(proposal.eligibleParticipantCount, 0);
 
         assertEq(governance.mainDAORegistrationAbortCursor(proposalId), 0);
+    }
+
+    function _expectedEmptyMerkleRoot() internal pure returns (uint256 root) {
+        root = LibPoseidon2Yul.hash_3(6, 0, 0);
+
+        for (uint256 i; i < 10; ++i) {
+            root = LibPoseidon2Yul.hash_3(5, root, root);
+        }
+    }
+
+    function testMerkleRootMatchesSingleEligibleLeafAndWeight() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, supporters[0]);
+        _closeMainDAORegistration(proposalId);
+
+        governance.finalizeMainDAORegistration(proposalId, 1);
+
+        ProposalTypes.MainDAORegistration memory registration =
+            governance.getMainDAORegistration(proposalId, bytes32(portfolio.portfolioOf(supporters[0])));
+
+        uint256 weight = Math.sqrt(registration.eligibleValue * 1e18);
+
+        uint256 expectedRoot = LibPoseidon2Yul.hash_3(4, registration.memberCommitment, weight);
+
+        uint256 zero = LibPoseidon2Yul.hash_3(6, 0, 0);
+
+        for (uint256 i; i < 10; ++i) {
+            expectedRoot = LibPoseidon2Yul.hash_3(5, expectedRoot, zero);
+            zero = LibPoseidon2Yul.hash_3(5, zero, zero);
+        }
+
+        assertTrue(registration.eligible);
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 1);
+        assertEq(governance.mainDAOMerkleRoot(proposalId), expectedRoot);
+    }
+
+    function testNonEligibleParticipantDoesNotEnterMerkleTree() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, weakSupporter);
+        _closeMainDAORegistration(proposalId);
+
+        governance.finalizeMainDAORegistration(proposalId, 1);
+
+        ProposalTypes.MainDAORegistration memory registration =
+            governance.getMainDAORegistration(proposalId, bytes32(portfolio.portfolioOf(weakSupporter)));
+
+        assertTrue(registration.finalized);
+        assertFalse(registration.eligible);
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 0);
+        assertEq(governance.mainDAOMerkleRoot(proposalId), _expectedEmptyMerkleRoot());
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+    }
+
+    function testMixedRegistrationAddsOnlyEligibleMembersToMerkleTree() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, supporters[0]);
+        _registerForMainDAO(proposalId, weakSupporter);
+
+        _closeMainDAORegistration(proposalId);
+
+        governance.finalizeMainDAORegistration(proposalId, 2);
+
+        ProposalTypes.MainDAORegistration memory eligibleRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(portfolio.portfolioOf(supporters[0])));
+
+        ProposalTypes.MainDAORegistration memory ineligibleRegistration =
+            governance.getMainDAORegistration(proposalId, bytes32(portfolio.portfolioOf(weakSupporter)));
+
+        assertTrue(eligibleRegistration.finalized);
+        assertTrue(eligibleRegistration.eligible);
+        assertEq(eligibleRegistration.eligibleValue, 500 ether);
+
+        assertTrue(ineligibleRegistration.finalized);
+        assertFalse(ineligibleRegistration.eligible);
+        assertEq(ineligibleRegistration.eligibleValue, 200 ether);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        assertEq(proposal.registeredParticipantCount, 2);
+        assertEq(proposal.finalizedParticipantCount, 2);
+        assertEq(proposal.eligibleParticipantCount, 1);
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 1);
+
+        uint256 weight = Math.sqrt(eligibleRegistration.eligibleValue * 1e18);
+
+        uint256 expectedRoot = LibPoseidon2Yul.hash_3(4, eligibleRegistration.memberCommitment, weight);
+
+        uint256 zero = LibPoseidon2Yul.hash_3(6, 0, 0);
+
+        for (uint256 i; i < 10; ++i) {
+            expectedRoot = LibPoseidon2Yul.hash_3(5, expectedRoot, zero);
+            zero = LibPoseidon2Yul.hash_3(5, zero, zero);
+        }
+
+        assertEq(governance.mainDAOMerkleRoot(proposalId), expectedRoot);
+    }
+
+    function testMerkleRootIsNotFinalizedUntilAllBatchesComplete() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, supporters[0]);
+        _registerForMainDAO(proposalId, supporters[1]);
+
+        _closeMainDAORegistration(proposalId);
+
+        governance.finalizeMainDAORegistration(proposalId, 1);
+
+        assertFalse(governance.mainDAOMerkleRootFinalized(proposalId));
+
+        governance.finalizeMainDAORegistration(proposalId, 1);
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 2);
+    }
+
+    function testEmptyRegistrationFinalizesCanonicalMerkleRoot() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _closeMainDAORegistration(proposalId);
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 0);
+        assertEq(governance.mainDAOMerkleRoot(proposalId), _expectedEmptyMerkleRoot());
+    }
+
+    function testRejectsDuplicateMemberCommitment() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        uint256 commitment = _memberCommitmentFor(proposalId, supporters[0]);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId, commitment);
+
+        vm.expectPartialRevert(GovernanceCore.DuplicateMemberCommitment.selector);
+        vm.prank(supporters[1]);
+        governance.registerForMainDAO(proposalId, commitment);
+    }
+
+    function testRejectsInvalidMemberCommitments() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        vm.expectPartialRevert(GovernanceCore.InvalidMemberCommitment.selector);
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId, 0);
+
+        uint256 modulus = governance.BN254_FIELD_MODULUS();
+
+        vm.expectPartialRevert(GovernanceCore.InvalidMemberCommitment.selector);
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId, modulus);
+    }
+
+    function testAbortedRegistrationDoesNotFinalizeMerkleRoot() public {
+        uint256 proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, supporters[0]);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        // Make the oracle price stale.
+        vm.warp(proposal.mainDaoRegistrationEndsAt + 1);
+
+        governance.beginMainDAORegistrationAbort(proposalId);
+
+        assertEq(
+            uint256(governance.getProposal(proposalId).status),
+            uint256(ProposalTypes.Status.MainDAORegistrationAborting)
+        );
+
+        governance.abortMainDAORegistrationBatch(proposalId, 1);
+
+        assertEq(
+            uint256(governance.getProposal(proposalId).status), uint256(ProposalTypes.Status.MainDAORegistrationAborted)
+        );
+
+        assertFalse(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 0);
+        assertEq(governance.mainDAOMerkleRoot(proposalId), 0);
     }
 }
