@@ -13,6 +13,7 @@ out/
 
 # Docs
 docs/
+structure.txt
 
 # Dotenv file
 .env
