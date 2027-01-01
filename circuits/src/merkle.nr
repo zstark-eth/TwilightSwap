@@ -48,6 +48,35 @@ pub fn create_empty_leaf() -> Field {
     poseidon2_hash3(6, 0, 0)
 }
 
+/// Computes the canonical empty subtree hash at every level.
+pub fn compute_empty_subtree_hashes() -> [Field; 11] {
+    let mut zeroes: [Field; 11] = [0; 11];
+
+    zeroes[0] = create_empty_leaf();
+
+    for level in 0..10 {
+        zeroes[level + 1] = create_merkle_node(zeroes[level], zeroes[level]);
+    }
+
+    zeroes
+}
+
+/// Computes a Merkle root from a leaf, siblings, and private path directions.
+/// A true direction means the current node is on the right.
+pub fn compute_merkle_root(leaf: Field, siblings: [Field; 10], path_indices: [bool; 10]) -> Field {
+    let mut current_hash = leaf;
+
+    for level in 0..10 {
+        if path_indices[level] {
+            current_hash = create_merkle_node(siblings[level], current_hash);
+        } else {
+            current_hash = create_merkle_node(current_hash, siblings[level]);
+        }
+    }
+
+    current_hash
+}
+
 // ---------------------------------------------------------------------
 // Known-answer tests
 // ---------------------------------------------------------------------

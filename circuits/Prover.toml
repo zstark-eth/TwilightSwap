@@ -1,2 +1,24 @@
-secret = "7"
-public_square = "49"
+merkle_root = "0x1f99a14518786f8ca8671cfbfd045517d62b25b4cbf137e02616ad3e54626bf5"
+context = "0x21"
+nullifier = "0x239bdf9906a6e3bcbad2b6cb3fc1490dd2c645be5072e20a7705c2e8dff250c7"
+member_secret = "0x07"
+nullifier_secret = "0x0b"
+voting_weight = "0x16"
+
+merkle_siblings = [
+    "0x296c77ba7924677940230963a53a3e01121ade6e32f77ea8d8384fcaab01e301",
+    "0x0e4a6b921cc803616fe68084693c22de0c2020d84c94dbddf1b8e1a33e1011ed",
+    "0x097b95c820c1874ecf5519e0f64ed0c9b2561660da2cfb4386b6b00a4b908ac3",
+    "0x19c547ef3c547f62d729b227224fc5bf12df5f3da03644f1475ab2c7eec4dd99",
+    "0x1714dd606c25564f04a81577bb54190d5a09e21c74fa18579697733468d24415",
+    "0x0d51bac18d90a3c8c6e2d307b53a431ef1699166ae7bf2464dd2cff83455fef",
+    "0x1fa51d4a96cd6fd8b91a0ec77938247c77ba4d9e10b5bd5949b08c4f37529468",
+    "0x1800459f86a1391225c16db8573209a91b2ed1ba7f8b8c32a12b7cb0ed7398a3",
+    "0x22fe6206dbc7ce45666fdebf006b81b470d8ab2e1295256c52af9caf368b7f90",
+    "0x27a9fab82a5d1da7d326b4f5554c9e3d1bd1f279a9f7ff0f402d9be3b4900488"
+]
+
+path_indices = [
+    false, false, false, false, false,
+    false, false, false, false, false
+]
