@@ -5,7 +5,8 @@ script = "script"
 out = "out"
 libs = ["lib"]
 fs_permissions = [
-    { access = "read", path = "./circuits/target" }
+    { access = "read", path = "./circuits/target" },
+    { access = "read-write", path = "./circuits/e2e" }
 ]
 solc = "0.8.39"
 auto_detect_solc = false

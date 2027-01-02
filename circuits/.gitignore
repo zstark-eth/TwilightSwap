@@ -1,2 +1,5 @@
 /target/
 toolchain.env
+# Generated private voting E2E inputs
+/ProverE2E.toml
+/e2e/dao_state.json

@@ -16,6 +16,9 @@ import {MockAsset} from "../mocks/MockAsset.sol";
 import {MockV3Aggregator} from "../mocks/MockV3Aggregator.sol";
 import {MockGovernanceExecutor} from "../mocks/MockGovernanceExecutor.sol";
 import {MockElectionKeyProvider} from "../mocks/MockElectionKeyProvider.sol";
+import {PrivateVoting} from "../../src/zk/PrivateVoting.sol";
+import {HonkVerifier} from "../../src/zk/PrivateVotingMembershipVerifier.sol";
+import {IPrivateVoting} from "../../src/interfaces/IPrivateVoting.sol";
 import {LibPoseidon2Yul} from "../../lib/poseidon2-evm/src/bn254/yul/LibPoseidon2Yul.sol";
 
 contract GovernanceCoreTest is Test {
@@ -1686,6 +1689,222 @@ contract GovernanceCoreTest is Test {
         );
 
         governance.closeMainDAVoting(proposalId);
+    }
+
+    function _prepareRealPrivateVotingState() internal returns (uint256 proposalId, uint256 context, uint256 nullifier, uint256 votingWeight ){
+        uint256 memberSecret = 7;
+        uint256 nullifierSecret = 11;
+
+        proposalId = _startMainDAORegistration();
+
+        context = governance.getMainDAOMemberContext(proposalId);
+
+        uint256 secretCommitment =
+            LibPoseidon2Yul.hash_3(1, memberSecret, nullifierSecret);
+
+        uint256 memberCommitment =
+            LibPoseidon2Yul.hash_3(2, secretCommitment, context);
+
+        nullifier =
+            LibPoseidon2Yul.hash_3(3, nullifierSecret, context);
+
+        vm.prank(supporters[0]);
+        governance.registerForMainDAO(proposalId, memberCommitment);
+
+        _closeMainDAORegistration(proposalId);
+        governance.finalizeMainDAORegistration(proposalId, 1);
+
+        bytes32 participationId =
+            bytes32(portfolio.portfolioOf(supporters[0]));
+
+        ProposalTypes.MainDAORegistration memory registration =
+            governance.getMainDAORegistration(proposalId, participationId);
+
+        assertTrue(registration.registered);
+        assertTrue(registration.finalized);
+        assertTrue(registration.eligible);
+
+        votingWeight = Math.sqrt(registration.eligibleValue * 1e18);
+
+        assertGt(votingWeight, 0);
+        assertLt(votingWeight, 2 ** 128);
+
+        uint256 expectedRoot =
+            LibPoseidon2Yul.hash_3(4, memberCommitment, votingWeight);
+
+        uint256 zero = LibPoseidon2Yul.hash_3(6, 0, 0);
+
+        for (uint256 i; i < 10; ++i) {
+            expectedRoot = LibPoseidon2Yul.hash_3(5, expectedRoot, zero);
+            zero = LibPoseidon2Yul.hash_3(5, zero, zero);
+        }
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 1);
+        assertEq(governance.getProposal(proposalId).eligibleParticipantCount, 1);
+        assertEq(governance.mainDAOMerkleRoot(proposalId), expectedRoot);
+
+        MockElectionKeyProvider provider = new MockElectionKeyProvider();
+
+        governance.setElectionKeyProvider(address(provider));
+
+        provider.setElectionPublicKey(
+            proposalId,
+            TEST_ELECTION_KEY_X,
+            TEST_ELECTION_KEY_Y
+        );
+
+        governance.startMainDAVoting(proposalId);
+
+        assertEq(
+            uint256(governance.getProposal(proposalId).status),
+            uint256(ProposalTypes.Status.MainDAVoting)
+        );
+    }
+
+    function testExportRealGovernancePrivateVotingState() public {
+        (uint256 proposalId, uint256 context,  uint256 nullifier, uint256 votingWeight) = _prepareRealPrivateVotingState();
+
+        string memory objectKey = "privateVotingE2E";
+
+        string memory json =
+            vm.serializeUint(objectKey, "proposal_id", proposalId);
+
+        json = vm.serializeUint(objectKey, "chain_id", block.chainid);
+        json = vm.serializeAddress(
+            objectKey,
+            "governance_address",
+            address(governance)
+        );
+        json = vm.serializeUint(
+            objectKey,
+            "merkle_root",
+            governance.mainDAOMerkleRoot(proposalId)
+        );
+        json = vm.serializeUint(objectKey, "context", context);
+        json = vm.serializeUint(objectKey, "nullifier", nullifier);
+        json = vm.serializeUint(
+            objectKey,
+            "encryption_key_x",
+            TEST_ELECTION_KEY_X
+        );
+        json = vm.serializeUint(
+            objectKey,
+            "encryption_key_y",
+            TEST_ELECTION_KEY_Y
+        );
+        json = vm.serializeUint(objectKey, "voting_weight", votingWeight);
+
+        vm.writeJson(json, "./circuits/e2e/dao_state.json");
+
+        emit log_string("Exported real GovernanceCore private voting state.");
+        emit log_named_uint("Proposal ID", proposalId);
+        emit log_named_uint("Voting weight", votingWeight);
+        emit log_named_uint("Merkle root", governance.mainDAOMerkleRoot(proposalId));
+        emit log_named_uint("Member context", context);
+    }
+
+    function _loadRealGovernanceE2EProof() internal view returns (bytes memory){
+        return vm.readFileBinary(
+            "circuits/e2e/real_governance_e2e_proof/proof"
+        );
+    }
+
+    function _loadRealGovernanceE2EInputs() internal view returns (bytes32[] memory inputs){
+        bytes memory raw = vm.readFileBinary(
+            "circuits/e2e/real_governance_e2e_proof/public_inputs"
+        );
+
+        assertEq(raw.length, 53 * 32);
+
+        inputs = new bytes32[](53);
+
+        for (uint256 i; i < 53; ++i) {
+            bytes32 input;
+
+            assembly ("memory-safe") {
+                input := mload(add(add(raw, 0x20), mul(i, 0x20)))
+            }
+
+            inputs[i] = input;
+        }
+    }
+
+    function _realGovernanceE2ECiphertext(bytes32[] memory inputs, uint256 offset) internal pure returns (bytes32[16] memory ciphertext) {
+        for (uint256 i; i < 16; ++i) {
+            ciphertext[i] = inputs[offset + i];
+        }
+    }
+
+    function _assertRealGovernanceE2EInputs(uint256 proposalId, uint256 context, uint256 nullifier, bytes32[] memory inputs) internal view {
+        ProposalTypes.Proposal memory proposal =
+            governance.getProposal(proposalId);
+
+        assertEq(inputs.length, 53);
+
+        assertEq(uint256(inputs[0]), governance.mainDAOMerkleRoot(proposalId));
+        assertEq(context, governance.getMainDAOMemberContext(proposalId));
+        assertEq(uint256(inputs[1]), context);
+        assertEq(uint256(inputs[2]), nullifier);
+
+        assertEq(
+            uint256(inputs[3]),
+            proposal.mainDaoEncryptionKeyX
+        );
+
+        assertEq(
+            uint256(inputs[4]),
+            proposal.mainDaoEncryptionKeyY
+        );
+
+        assertEq(
+            uint256(proposal.status),
+            uint256(ProposalTypes.Status.MainDAVoting)
+        );
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+    }
+
+    function testRealGovernanceCoreAcceptsGeneratedPrivateVote() public {
+        (
+            uint256 proposalId,
+            uint256 context,
+            uint256 nullifier,
+
+        ) = _prepareRealPrivateVotingState();
+
+        bytes memory proof = _loadRealGovernanceE2EProof();
+        bytes32[] memory inputs = _loadRealGovernanceE2EInputs();
+
+        _assertRealGovernanceE2EInputs(
+            proposalId,
+            context,
+            nullifier,
+            inputs
+        );
+
+        HonkVerifier verifier = new HonkVerifier();
+
+        PrivateVoting privateVoting = new PrivateVoting(
+            address(governance),
+            address(verifier)
+        );
+
+        vm.expectEmit(true, true, false, true, address(privateVoting));
+
+        emit IPrivateVoting.EncryptedVoteSubmitted(
+            proposalId,
+            inputs[2],
+            _realGovernanceE2ECiphertext(inputs, 5),
+            _realGovernanceE2ECiphertext(inputs, 21),
+            _realGovernanceE2ECiphertext(inputs, 37)
+        );
+
+        privateVoting.castVote(proposalId, proof, inputs);
+
+        assertTrue(
+            privateVoting.usedNullifiers(proposalId, inputs[2])
+        );
     }
 
 }
