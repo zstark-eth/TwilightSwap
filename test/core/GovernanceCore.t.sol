@@ -15,6 +15,7 @@ import {MockLPFactory, MockLPToken} from "../mocks/MockLPFactory.sol";
 import {MockAsset} from "../mocks/MockAsset.sol";
 import {MockV3Aggregator} from "../mocks/MockV3Aggregator.sol";
 import {MockGovernanceExecutor} from "../mocks/MockGovernanceExecutor.sol";
+import {MockElectionKeyProvider} from "../mocks/MockElectionKeyProvider.sol";
 import {LibPoseidon2Yul} from "../../lib/poseidon2-evm/src/bn254/yul/LibPoseidon2Yul.sol";
 
 contract GovernanceCoreTest is Test {
@@ -25,12 +26,18 @@ contract GovernanceCoreTest is Test {
 
     string internal constant PROPOSAL_URI = "ipfs://twilight-proposal-001";
 
+    uint256 internal constant TEST_ELECTION_KEY_X =
+        0x2c39bbbde2d0ffcb5c4317dcbfa1771cf554a2f33c647446632fa707a5bf5f3f;
+    uint256 internal constant TEST_ELECTION_KEY_Y =
+        0x2b9c81935298af5ebe22f1a7279bb76781e6cadba3fb6c5c41ed942392dc687c;
+
     MockLPFactory internal factory;
     LPNFT internal portfolio;
     LPValuator internal valuator;
     LPVotingPower internal votingPower;
     GovernanceCore internal governance;
     MockGovernanceExecutor internal governanceExecutor;
+    MockElectionKeyProvider internal electionKeyProvider;
 
     MockAsset internal weth;
     MockAsset internal usdc;
@@ -1435,4 +1442,250 @@ contract GovernanceCoreTest is Test {
         assertEq(governance.mainDAOMerkleLeafCount(proposalId), 0);
         assertEq(governance.mainDAOMerkleRoot(proposalId), 0);
     }
+    
+
+
+    function _configureElectionKeyProvider() internal {
+        electionKeyProvider = new MockElectionKeyProvider();
+        governance.setElectionKeyProvider(address(electionKeyProvider));
+    }
+
+    function _prepareMainDAOWithParticipant(address participant)
+        internal
+        returns (uint256 proposalId)
+    {
+        proposalId = _startMainDAORegistration();
+
+        _registerForMainDAO(proposalId, participant);
+        _closeMainDAORegistration(proposalId);
+
+        governance.finalizeMainDAORegistration(proposalId, 1);
+    }
+
+    function _startMainDAVotingWithParticipant(address participant)
+        internal
+        returns (uint256 proposalId)
+    {
+        _configureElectionKeyProvider();
+
+        proposalId = _prepareMainDAOWithParticipant(participant);
+
+        electionKeyProvider.setElectionPublicKey(
+            proposalId,
+            TEST_ELECTION_KEY_X,
+            TEST_ELECTION_KEY_Y
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testCannotStartMainDAVotingBeforeRegistrationFinalizes() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _startMainDAORegistration();
+
+        electionKeyProvider.setElectionPublicKey(
+            proposalId,
+            TEST_ELECTION_KEY_X,
+            TEST_ELECTION_KEY_Y
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.MainDAORegistrationNotFinalized.selector,
+                proposalId
+            )
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testCannotStartMainDAVotingWithoutEligibleParticipants() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _startMainDAORegistration();
+
+        _closeMainDAORegistration(proposalId);
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 0);
+
+        electionKeyProvider.setElectionPublicKey(
+            proposalId,
+            TEST_ELECTION_KEY_X,
+            TEST_ELECTION_KEY_Y
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.NoEligibleMainDAOParticipants.selector,
+                proposalId
+            )
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testCannotStartMainDAVotingWithoutElectionKeyProvider() public {
+        uint256 proposalId = _prepareMainDAOWithParticipant(supporters[0]);
+
+        vm.expectRevert(
+            GovernanceCore.ElectionKeyProviderNotConfigured.selector
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testCannotStartMainDAVotingWhenElectionKeyIsUnavailable() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _prepareMainDAOWithParticipant(supporters[0]);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.ElectionKeyUnavailable.selector,
+                proposalId
+            )
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testRejectsZeroElectionPublicKey() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _prepareMainDAOWithParticipant(supporters[0]);
+
+        electionKeyProvider.setElectionPublicKey(proposalId, 0, 0);
+
+        vm.expectRevert(GovernanceCore.InvalidElectionPublicKey.selector);
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testRejectsOutOfRangeElectionPublicKey() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _prepareMainDAOWithParticipant(supporters[0]);
+
+        electionKeyProvider.setElectionPublicKey(
+            proposalId,
+            governance.BN254_FIELD_MODULUS(),
+            1
+        );
+
+        vm.expectRevert(GovernanceCore.InvalidElectionPublicKey.selector);
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testStartsMainDAVotingAndSnapshotsElectionKey() public {
+        _configureElectionKeyProvider();
+
+        uint256 proposalId = _prepareMainDAOWithParticipant(supporters[0]);
+
+        electionKeyProvider.setElectionPublicKey(
+            proposalId,
+            TEST_ELECTION_KEY_X,
+            TEST_ELECTION_KEY_Y
+        );
+
+        uint64 expectedStart = uint64(block.timestamp);
+
+        governance.startMainDAVoting(proposalId);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        assertEq(
+            uint256(proposal.status),
+            uint256(ProposalTypes.Status.MainDAVoting)
+        );
+
+        assertEq(proposal.mainDaoEncryptionKeyX, TEST_ELECTION_KEY_X);
+        assertEq(proposal.mainDaoEncryptionKeyY, TEST_ELECTION_KEY_Y);
+
+        assertEq(uint256(proposal.mainDaoVotingStartedAt), uint256(expectedStart));
+
+        assertEq(
+            uint256(proposal.mainDaoVotingEndsAt),
+            uint256(expectedStart) + uint256(governance.MAIN_DAO_VOTING_DURATION())
+        );
+
+        assertTrue(governance.mainDAOMerkleRootFinalized(proposalId));
+        assertEq(governance.mainDAOMerkleLeafCount(proposalId), 1);
+        assertEq(proposal.eligibleParticipantCount, 1);
+
+        // Changing the provider must not change the key already stored in the proposal.
+        electionKeyProvider.setElectionPublicKey(proposalId, 3, 4);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(proposal.mainDaoEncryptionKeyX, TEST_ELECTION_KEY_X);
+        assertEq(proposal.mainDaoEncryptionKeyY, TEST_ELECTION_KEY_Y);
+    }
+
+    function testCannotStartMainDAVotingTwice() public {
+        uint256 proposalId = _startMainDAVotingWithParticipant(supporters[0]);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.MainDAORegistrationNotFinalized.selector,
+                proposalId
+            )
+        );
+
+        governance.startMainDAVoting(proposalId);
+    }
+
+    function testCannotCloseMainDAVotingBeforeDeadline() public {
+        uint256 proposalId = _startMainDAVotingWithParticipant(supporters[0]);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.VotingStillActive.selector,
+                proposal.mainDaoVotingEndsAt
+            )
+        );
+
+        governance.closeMainDAVoting(proposalId);
+    }
+
+    function testClosesMainDAVotingAtDeadline() public {
+        uint256 proposalId = _startMainDAVotingWithParticipant(supporters[0]);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoVotingEndsAt);
+
+        governance.closeMainDAVoting(proposalId);
+
+        proposal = governance.getProposal(proposalId);
+
+        assertEq(
+            uint256(proposal.status),
+            uint256(ProposalTypes.Status.MainDAVotingClosed)
+        );
+    }
+
+    function testCannotCloseMainDAVotingTwice() public {
+        uint256 proposalId = _startMainDAVotingWithParticipant(supporters[0]);
+
+        ProposalTypes.Proposal memory proposal = governance.getProposal(proposalId);
+
+        vm.warp(proposal.mainDaoVotingEndsAt);
+
+        governance.closeMainDAVoting(proposalId);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                GovernanceCore.VotingNotActive.selector,
+                proposalId
+            )
+        );
+
+        governance.closeMainDAVoting(proposalId);
+    }
+
 }

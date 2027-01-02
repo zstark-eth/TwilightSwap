@@ -16,7 +16,8 @@ library ProposalTypes {
         Executed,
         Cancelled,
         MainDAORegistrationAborting,
-        MainDAORegistrationAborted
+        MainDAORegistrationAborted,
+        MainDAVotingClosed
     }
 
     struct MainDAORegistration {
@@ -65,5 +66,11 @@ library ProposalTypes {
         uint32 finalizationCursor;
 
         Status status;
+
+        // Main DAO private voting configuration.
+        uint256 mainDaoEncryptionKeyX;
+        uint256 mainDaoEncryptionKeyY;
+        uint64 mainDaoVotingStartedAt;
+        uint64 mainDaoVotingEndsAt;
     }
 }

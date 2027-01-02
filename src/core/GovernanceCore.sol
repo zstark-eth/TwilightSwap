@@ -12,6 +12,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IVotingPowerAdapter} from "../interfaces/IVotingPowerAdapter.sol";
 import {IParticipationSource} from "../interfaces/IParticipationSource.sol";
 import {ProposalTypes} from "./ProposalTypes.sol";
+import {IElectionKeyProvider} from "../interfaces/IElectionKeyProvider.sol";
 
 contract GovernanceCore is Ownable, ReentrancyGuard {
     using IncrementalMerkleTree for IncrementalMerkleTree.Tree;
@@ -28,6 +29,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     uint64 public constant PRE_DAO_DURATION = 1 days;
     uint64 public constant MAIN_DAO_DELAY = 3 days;
     uint64 public constant MAIN_DAO_REGISTRATION_DURATION = 1 days;
+    uint64 public constant MAIN_DAO_VOTING_DURATION = 3 days;
     uint64 public constant PROPOSAL_COOLDOWN = 30 days;
     uint256 public constant BN254_FIELD_MODULUS = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001;
     uint256 private constant VOTING_WEIGHT_SCALE = 1e18;
@@ -40,6 +42,7 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     uint256 public minimumSupporterValue;
 
     address public governanceExecutor;
+    IElectionKeyProvider public electionKeyProvider;
 
     mapping(uint256 proposalId => ProposalTypes.Proposal proposal) private _proposals;
 
@@ -80,6 +83,17 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     error TimestampOverflow();
     error GovernanceExecutorAlreadySet();
     error InvalidGovernanceExecutor();
+    error ElectionKeyProviderAlreadySet();
+    error InvalidElectionKeyProvider();
+    error ElectionKeyProviderNotConfigured();
+    error ElectionKeyUnavailable(uint256 proposalId);
+    error InvalidElectionPublicKey();
+    error MainDAORegistrationNotFinalized(uint256 proposalId);
+    error MainDAOMerkleRootNotFinalized(uint256 proposalId);
+    error NoEligibleMainDAOParticipants(uint256 proposalId);
+    error MainDAOMerkleLeafCountMismatch(uint256 eligibleCount, uint256 leafCount);
+    error VotingNotActive(uint256 proposalId);
+    error VotingStillActive(uint64 endsAt);
     error UnauthorizedGovernanceExecutor();
     error InvalidGovernanceParameters();
     error TooManyMainDAOParticipants(uint256 maximum);
@@ -105,6 +119,20 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
     );
 
     event GovernanceExecutorConfigured(address indexed executor);
+
+    event ElectionKeyProviderConfigured(address indexed provider);
+
+    event MainDAVotingStarted(
+        uint256 indexed proposalId,
+        uint256 merkleRoot,
+        uint32 leafCount,
+        uint256 encryptionKeyX,
+        uint256 encryptionKeyY,
+        uint64 votingStartedAt,
+        uint64 votingEndsAt
+    );
+
+    event MainDAVotingClosed(uint256 indexed proposalId, uint64 closedAt);
 
     event SupportRegistered(uint256 indexed proposalId, uint32 supporterCount);
 
@@ -212,6 +240,22 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
         emit GovernanceExecutorConfigured(executor);
     }
 
+    /// @notice Configures the election key provider exactly once.
+    /// @dev The provider must supply a public key for each proposal.
+    function setElectionKeyProvider(address provider) external onlyOwner {
+        if (address(electionKeyProvider) != address(0)) {
+            revert ElectionKeyProviderAlreadySet();
+        }
+
+        if (provider == address(0) || provider.code.length == 0) {
+            revert InvalidElectionKeyProvider();
+        }
+
+        electionKeyProvider = IElectionKeyProvider(provider);
+
+        emit ElectionKeyProviderConfigured(provider);
+    }
+
     /// @notice Updates governance parameters through approved DAO execution.
     /// @dev Only the configured execution contract may call this function.
     function updateGovernanceParameters(
@@ -302,7 +346,11 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
             finalizedParticipantCount: 0,
             eligibleParticipantCount: 0,
             finalizationCursor: 0,
-            status: ProposalTypes.Status.PreDAO
+            status: ProposalTypes.Status.PreDAO,
+            mainDaoEncryptionKeyX: 0,
+            mainDaoEncryptionKeyY: 0,
+            mainDaoVotingStartedAt: 0,
+            mainDaoVotingEndsAt: 0
         });
 
         lastProposalCreatedAt[msg.sender] = createdAt;
@@ -651,6 +699,97 @@ contract GovernanceCore is Ownable, ReentrancyGuard {
                 proposal.eligibleParticipantCount
             );
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Main DAO private voting lifecycle
+    // ---------------------------------------------------------------------
+
+    /// @notice Starts private voting after registration and Merkle finalization.
+    /// @dev Anyone may start voting once an election key is available.
+    function startMainDAVoting(uint256 proposalId) external {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
+
+        if (proposal.status != ProposalTypes.Status.MainDAORegistrationFinalized) {
+            revert MainDAORegistrationNotFinalized(proposalId);
+        }
+
+        if (!mainDAOMerkleRootFinalized[proposalId]) {
+            revert MainDAOMerkleRootNotFinalized(proposalId);
+        }
+
+        uint32 leafCount = mainDAOMerkleLeafCount[proposalId];
+
+        if (proposal.eligibleParticipantCount == 0 || leafCount == 0) {
+            revert NoEligibleMainDAOParticipants(proposalId);
+        }
+
+        if (leafCount != proposal.eligibleParticipantCount) {
+            revert MainDAOMerkleLeafCountMismatch(
+                proposal.eligibleParticipantCount,
+                leafCount
+            );
+        }
+
+        IElectionKeyProvider provider = electionKeyProvider;
+
+        if (address(provider) == address(0)) {
+            revert ElectionKeyProviderNotConfigured();
+        }
+
+        (uint256 publicKeyX, uint256 publicKeyY, bool available) =
+            provider.getElectionPublicKey(proposalId);
+
+        if (!available) {
+            revert ElectionKeyUnavailable(proposalId);
+        }
+
+        if (
+            (publicKeyX == 0 && publicKeyY == 0)
+                || publicKeyX >= BN254_FIELD_MODULUS
+                || publicKeyY >= BN254_FIELD_MODULUS
+        ) {
+            revert InvalidElectionPublicKey();
+        }
+
+        uint64 votingStartedAt = _toUint64(block.timestamp);
+        uint64 votingEndsAt = _toUint64(
+            block.timestamp + MAIN_DAO_VOTING_DURATION
+        );
+
+        proposal.mainDaoEncryptionKeyX = publicKeyX;
+        proposal.mainDaoEncryptionKeyY = publicKeyY;
+        proposal.mainDaoVotingStartedAt = votingStartedAt;
+        proposal.mainDaoVotingEndsAt = votingEndsAt;
+        proposal.status = ProposalTypes.Status.MainDAVoting;
+
+        emit MainDAVotingStarted(
+            proposalId,
+            mainDAOMerkleRoot[proposalId],
+            leafCount,
+            publicKeyX,
+            publicKeyY,
+            votingStartedAt,
+            votingEndsAt
+        );
+    }
+
+    /// @notice Closes Main DAO voting after its deadline.
+    /// @dev Anyone may close voting after the deadline.
+    function closeMainDAVoting(uint256 proposalId) external {
+        ProposalTypes.Proposal storage proposal = _getProposalStorage(proposalId);
+
+        if (proposal.status != ProposalTypes.Status.MainDAVoting) {
+            revert VotingNotActive(proposalId);
+        }
+
+        if (block.timestamp < proposal.mainDaoVotingEndsAt) {
+            revert VotingStillActive(proposal.mainDaoVotingEndsAt);
+        }
+
+        proposal.status = ProposalTypes.Status.MainDAVotingClosed;
+
+        emit MainDAVotingClosed(proposalId, _toUint64(block.timestamp));
     }
 
     function _completeMainDAORegistrationClose(
